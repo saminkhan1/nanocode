@@ -70,6 +70,7 @@ pub(crate) struct ToolRegistry {
     pub(super) policies: Vec<Arc<dyn crate::CodeModeToolPolicy>>,
     pub(super) hand_calls: Option<Arc<dyn crate::embedded::HandCalls>>,
     pub(super) hand_authorizer: Option<Arc<dyn HandAuthorizer>>,
+    pub(super) effect_gate: Option<Arc<dyn crate::effects::EffectGate>>,
     nested_gate: Arc<super::admission::AdmissionGate>,
     excluded_code_tools: HashSet<String>,
     held: Arc<HeldMetadata>,
@@ -299,6 +300,23 @@ impl ToolRegistry {
     }
 
     pub(crate) async fn execute_nested(
+        &self,
+        name: &str,
+        input: Value,
+        context: ToolContext<'_>,
+    ) -> ToolOutput {
+        let call_id = context.call_id();
+        let output = self.dispatch_nested(name, input, context).await;
+        if let Some(gate) = &self.effect_gate
+            && gate.effect(name).needs_row()
+            && !crate::sim::mutated(crate::sim::Mutation::NestedSkipsAfter)
+        {
+            gate.after_nested(call_id, &output).await;
+        }
+        output
+    }
+
+    async fn dispatch_nested(
         &self,
         name: &str,
         input: Value,
@@ -689,6 +707,7 @@ impl ToolRegistry {
             policies: Vec::new(),
             hand_calls: None,
             hand_authorizer: None,
+            effect_gate: None,
             nested_gate: Arc::default(),
             excluded_code_tools: HashSet::new(),
             held: Arc::default(),

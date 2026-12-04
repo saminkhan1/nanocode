@@ -57,6 +57,14 @@ pub trait EffectGate: Send + Sync + 'static {
         false
     }
 
+    fn after_nested<'a>(
+        &'a self,
+        _call_id: &'a str,
+        _output: &'a ToolOutput,
+    ) -> HostFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
     fn settle(&self) -> HostFuture<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
