@@ -27,7 +27,11 @@ use nanocode_code_mode_engine::{
     sim::{Mutation as EngineMutation, mutate as mutate_engine},
 };
 use nanocode_sync::watch;
-use nanocode_tool_runtime::{SessionEnvironment, Tools, runtime::ToolRuntime};
+use nanocode_tool_runtime::{
+    SessionEnvironment, Tools,
+    effects::{EffectCall, EffectClass, EffectGate},
+    runtime::ToolRuntime,
+};
 use serde_json::{Value, json};
 
 use crate::{
@@ -47,6 +51,7 @@ const OVERLAP_TICK_NS: u64 = 1_000_000;
 const IDLE_SESSIONS: Range<u64> = 1..9;
 const CATALOG_TOOLS: Range<u64> = 1..400;
 const CATALOG_FIELDS: Range<u64> = 1..12;
+const GATED_CALLS: Range<u64> = 101..512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CellCallsMutation {
@@ -65,10 +70,11 @@ pub enum CellCallsMutation {
     HeldSkipsTools,
     UnsharedToolMetadata,
     FailureDropsDelivered,
+    NestedSkipsAfter,
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::None,
         Self::CrossResults,
         Self::RootRecoveryUnbound,
@@ -84,6 +90,7 @@ impl CellCallsMutation {
         Self::HeldSkipsTools,
         Self::UnsharedToolMetadata,
         Self::FailureDropsDelivered,
+        Self::NestedSkipsAfter,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -109,6 +116,7 @@ impl CellCallsMutation {
             Self::HeldSkipsTools => "held_skips_tools",
             Self::UnsharedToolMetadata => "unshared_tool_metadata",
             Self::FailureDropsDelivered => "failure_drops_delivered",
+            Self::NestedSkipsAfter => "nested_skips_after",
         }
     }
 
@@ -763,6 +771,128 @@ fn idle_registry(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Resul
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Effect {
+    Before(String),
+    Ran(u64, String),
+    After(String),
+    Nested(String),
+}
+
+struct RecordedEffects {
+    seen: std::sync::mpsc::Sender<Effect>,
+}
+
+impl EffectGate for RecordedEffects {
+    fn effect(&self, _tool: &str) -> EffectClass {
+        EffectClass::External
+    }
+
+    fn before<'a>(&'a self, call: EffectCall<'a>) -> HostFuture<'a, Result<(), String>> {
+        let sent = self.seen.send(Effect::Before(call.call_id.to_owned()));
+        Box::pin(async move { sent.map_err(|error| error.to_string()) })
+    }
+
+    fn after<'a>(&'a self, call_id: &'a str, _output: &'a ToolOutput) -> HostFuture<'a, ()> {
+        let _ = self.seen.send(Effect::After(call_id.to_owned()));
+        Box::pin(async {})
+    }
+
+    fn after_nested<'a>(&'a self, call_id: &'a str, _output: &'a ToolOutput) -> HostFuture<'a, ()> {
+        let _ = self.seen.send(Effect::Nested(call_id.to_owned()));
+        Box::pin(async {})
+    }
+}
+
+struct RecordedCalls {
+    seen: std::sync::mpsc::Sender<Effect>,
+}
+
+impl nanocode_tool_runtime::FunctionHandler for RecordedCalls {
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        input: Value,
+        context: ToolContext<'a>,
+    ) -> HostFuture<'a, Result<Value, String>> {
+        let ran = input
+            .get("i")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("{name} got no index: {input}"))
+            .and_then(|index| {
+                self.seen
+                    .send(Effect::Ran(index, context.call_id().to_owned()))
+                    .map(|()| index)
+                    .map_err(|error| error.to_string())
+            });
+        Box::pin(async move { ran.map(|index| json!({ "i": index })) })
+    }
+}
+
+fn nested_effects(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Result<(), String> {
+    nanocode_tool_runtime::sim::mutate(if mutation == CellCallsMutation::NestedSkipsAfter {
+        nanocode_tool_runtime::sim::Mutation::NestedSkipsAfter
+    } else {
+        nanocode_tool_runtime::sim::Mutation::None
+    });
+    let mut rng = Rng::derive(seed, "cell_calls_nested_effects");
+    let calls = rng.range(GATED_CALLS.start, GATED_CALLS.end);
+    let session = format!("cell-nested-effects-{seed}");
+    let (seen, effects) = std::sync::mpsc::channel();
+    let tool = nanocode_tool_runtime::FunctionTool::new(
+        "t".to_owned(),
+        "Tool t".to_owned(),
+        json!({ "type": "object", "properties": { "i": { "type": "integer" } } }),
+        Arc::new(RecordedCalls { seen: seen.clone() }),
+    );
+    let tools = Tools::builder()
+        .without_defaults()
+        .tool(tool)
+        .effect_gate(Arc::new(RecordedEffects { seen }))
+        .build()
+        .map_err(|error| format!("tools: {error}"))?;
+    let runtime = ToolRuntime::new_with_tools(std::env::temp_dir(), Vec::new(), &tools);
+    let mut spawned = Vec::new();
+    let code = format!("for (let i = 0; i < {calls}; i += 1) {{ await tools.t({{ i }}); }}");
+    let exec = runtime.execute_code_owned(&code, cell_context(&session, &format!("{session}-exec")));
+    let mut exec = std::pin::pin!(exec);
+    let execution = spin(&mut exec, &mut spawned, clock)
+        .ok_or_else(|| "nested_effects: the exec never finished".to_owned())?
+        .map_err(|error| format!("nested_effects: the exec failed: {error}"))?;
+    if !execution.success {
+        return Err(format!(
+            "nested_effects: the exec of {calls} nested calls did not succeed"
+        ));
+    }
+    let effects = effects.try_iter().collect::<Vec<_>>();
+    let mut ids = HashSet::new();
+    for index in 0..calls {
+        let at = usize::try_from(index * 2).expect("an effect index fits in usize");
+        let (Some(Effect::Ran(ran, call_id)), Some(Effect::Nested(after))) =
+            (effects.get(at), effects.get(at + 1))
+        else {
+            return Err(format!(
+                "nested_effects: nested call {index} of {calls} was not seen by after_nested, alone, before the next was dispatched: {:?}",
+                effects.iter().skip(at).take(2).collect::<Vec<_>>()
+            ));
+        };
+        if *ran != index || after != call_id || !ids.insert(call_id.clone()) {
+            return Err(format!(
+                "nested_effects: nested call {index} of {calls} ran as {ran} under {call_id}, seen by after_nested as {after}"
+            ));
+        }
+    }
+    let want = usize::try_from(calls * 2).expect("an effect count fits in usize");
+    if effects.len() != want {
+        return Err(format!(
+            "nested_effects: {calls} nested calls recorded {} effects, want {want}: {:?}",
+            effects.len(),
+            effects.iter().skip(want).take(2).collect::<Vec<_>>()
+        ));
+    }
+    Ok(())
+}
+
 fn nested_call(start: u64, ticks: u64) -> NestedToolCall {
     NestedToolCall {
         call_id: String::new(),
@@ -1068,6 +1198,10 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         let clock = Clock::new();
         crate::host::entered(seed, &clock, || shared_registry(seed, mutation, &clock))
     };
+    let gated = {
+        let clock = Clock::new();
+        crate::host::entered(seed, &clock, || nested_effects(seed, mutation, &clock))
+    };
     crate::host::enter(seed, &Clock::new());
     let mut host = EmbeddedHost::spawn().expect("the embedded host starts");
     let mut digest = fnv(FNV_OFFSET, shape.as_bytes());
@@ -1079,6 +1213,7 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         .and_then(|()| idle)
         .and_then(|()| registry)
         .and_then(|()| shared)
+        .and_then(|()| gated)
         .and_then(|()| root_recovery(seed, mutation))
         .and_then(|()| held_journals(seed, mutation))
         .and_then(|()| severed_cell(seed, mutation))

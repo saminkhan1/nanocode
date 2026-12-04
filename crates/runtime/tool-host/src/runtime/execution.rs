@@ -761,6 +761,7 @@ impl NativeToolRuntime {
             .clone()
             .or_else(|| self.executors.as_ref().map(CodeModeExecutors::calls));
         registry.hand_authorizer = tools.hand_authorizer.clone();
+        registry.effect_gate = tools.effect_gate();
         self
     }
 
