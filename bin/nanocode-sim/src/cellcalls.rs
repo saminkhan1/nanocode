@@ -854,7 +854,8 @@ fn nested_effects(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Resu
     let runtime = ToolRuntime::new_with_tools(std::env::temp_dir(), Vec::new(), &tools);
     let mut spawned = Vec::new();
     let code = format!("for (let i = 0; i < {calls}; i += 1) {{ await tools.t({{ i }}); }}");
-    let exec = runtime.execute_code_owned(&code, cell_context(&session, &format!("{session}-exec")));
+    let exec =
+        runtime.execute_code_owned(&code, cell_context(&session, &format!("{session}-exec")));
     let mut exec = std::pin::pin!(exec);
     let execution = spin(&mut exec, &mut spawned, clock)
         .ok_or_else(|| "nested_effects: the exec never finished".to_owned())?
