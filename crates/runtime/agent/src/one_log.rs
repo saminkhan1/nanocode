@@ -55,6 +55,7 @@ pub use children::{ChildScope, child_scope};
 pub use facts::sim as facts_sim;
 pub(crate) use handles::Handles;
 pub use import::sim as import_sim;
+pub use legacy::open as open_one_log;
 pub use over::{OneLogOver, ServedStore};
 
 pub(crate) use crate::log_common::{

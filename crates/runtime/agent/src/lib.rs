@@ -38,7 +38,7 @@ pub use log_common::{Exported, Fire, Heard, Imported, WakeError};
 #[cfg(not(nanocode_gates_only))]
 pub use one_log::{
     ChildScope, OneLog, OneLogJournals, OneLogOver, OneLogStore,
-    Policy, ServedStore, child_scope, facts_sim, import_sim,
+    Policy, ServedStore, child_scope, facts_sim, import_sim, open_one_log,
 };
 pub use record_formats::{RECORD_FORMATS, RecordFormat};
 #[cfg(feature = "full")]

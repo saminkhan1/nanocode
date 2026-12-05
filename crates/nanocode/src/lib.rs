@@ -169,7 +169,7 @@ pub mod turnlog {
         ServedStore, Staged, ThreadCommand, ThreadFacts, ThreadFold, ThreadHolds, ThreadJournals,
         ThreadLog, ThreadLogs, ThreadPath, ThreadPaths, ThreadPolicy, ThreadReply, ThreadState,
         ThreadStore, ThreadTurns, ThreadWakes, WakeError, Window, child_scope, facts_sim,
-        import_sim, session_log_sim, thread_history, thread_scope_sim,
+        import_sim, open_one_log, session_log_sim, thread_history, thread_scope_sim,
     };
     pub use nanocode_tool_runtime::effects::{EffectCall, EffectGate};
     pub use nanocode_turnlog::*;
