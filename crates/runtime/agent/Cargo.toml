@@ -53,7 +53,12 @@ nanocode-gatelog.workspace = true
 nanocode-gates.workspace = true
 nanocode-turnlog.workspace = true
 nanocode-durability-core.workspace = true
+nanocode-store-sqlite.workspace = true
+nanocode-tool-host.workspace = true
 serde_json.workspace = true
 
 [[test]]
 name = "gatelog_parity"
+
+[[test]]
+name = "gate_holds"

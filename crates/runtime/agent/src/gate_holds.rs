@@ -3,13 +3,13 @@ use std::sync::Arc;
 
 use nanocode_gatelog::Session;
 use nanocode_gates::{GateFactLog, GatesError, SharedGates};
-use nanocode_sync::Atom;
+use nanocode_sync::{Atom, Semaphore};
 use nanocode_tool_host::{
     effects::{Carried, RemoteBarrier},
     embedded::HostFuture,
-    hold::{Answer, HoldCall, HoldError, HoldLedger, LedgerError, Resumption, Running},
+    hold::{HoldCall, HoldLedger, LedgerError, Running},
 };
-use nanocode_turnlog::{EffectClass, Effects};
+use nanocode_turnlog::{Answer, EffectClass, Effects, HeldCall, Hold, HoldError, Resumption};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -28,27 +28,30 @@ fn stored(error: GatesError) -> StoreError {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct HeldEntry {
-    call_id: String,
-    tool: String,
-    input: Box<RawValue>,
-    card: Box<RawValue>,
-    turn: Option<String>,
-    resolved: bool,
-}
-
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct HoldState {
-    holds: BTreeMap<String, HeldEntry>,
+    holds: BTreeMap<String, Hold>,
     /// Monotonic version for concurrent-mutation detection.
     #[serde(default)]
     version: u64,
 }
 
-/// GateHolds manages hold state persisted as a gate-store record,
-/// fenced by the GateFactLog's owner claim.
-/// Implements HoldLedger and RemoteBarrier.
+fn journal(error: impl std::fmt::Display) -> LedgerError {
+    LedgerError::Journal(error.to_string())
+}
+
+/// GateHolds keeps each hold as a `nanocode_turnlog::Hold` in a gate-store
+/// record, fenced by the GateFactLog's owner claim, and moves it only through
+/// `Hold::{hold, resolve, release}`. Implements HoldLedger and RemoteBarrier.
+///
+/// One write runs at a time, and the record is saved before the change is
+/// published, so two answers to one hold never both run. A write that may have
+/// landed without being published (a failed or dropped save) marks the state
+/// stale, and the next write reloads the record first.
+///
+/// `resolved` holds the keys this instance resolved to `Resumption::Run` and
+/// nobody has claimed yet. A new instance starts with none, so every
+/// `Hold::Running` it loads is reported by `uncertain_holds` and never runs.
 ///
 /// # EffectGate
 ///
@@ -65,30 +68,25 @@ pub struct GateHolds {
     state: Atom<HoldState>,
     resolved: Atom<BTreeSet<String>>,
     effects: Arc<Atom<Effects>>,
+    writer: Semaphore,
+    stale: Atom<bool>,
 }
 
 impl GateHolds {
-    /// Open or create hold state for a session.
+    /// Open or create hold state for a session. The store must keep session
+    /// records: holds that did not survive a restart could run twice.
     pub async fn open(
         facts: Arc<GateFactLog>,
         store: SharedGates,
         session_id: &str,
     ) -> Result<Self, StoreError> {
+        if !store.keeps_records() {
+            return Err(StoreError::Backend(
+                "gate holds need a store that keeps session records".to_owned(),
+            ));
+        }
         let hold_session = hold_session(session_id);
-        let state = if store.keeps_records() {
-            let records = store.records().await?;
-            match records.into_iter().find(|(id, _)| id == hold_session.id()) {
-                Some((_, body)) => serde_json::from_slice::<HoldState>(&body).map_err(|error| {
-                    StoreError::Backend(format!(
-                        "corrupt gate hold record for {}: {error}",
-                        hold_session.id()
-                    ))
-                })?,
-                None => HoldState::default(),
-            }
-        } else {
-            HoldState::default()
-        };
+        let state = load(&store, &hold_session).await?;
         Ok(Self {
             facts,
             store,
@@ -96,6 +94,8 @@ impl GateHolds {
             state: Atom::new(state),
             resolved: Atom::default(),
             effects: Arc::new(Atom::new(Effects::default())),
+            writer: Semaphore::new(1),
+            stale: Atom::new(false),
         })
     }
 
@@ -105,9 +105,6 @@ impl GateHolds {
     }
 
     async fn persist(&self, state: &HoldState) -> Result<(), StoreError> {
-        if !self.store.keeps_records() {
-            return Ok(());
-        }
         let epoch = self.facts.head_epoch().await.map_err(stored)?;
         let body =
             serde_json::to_vec(state).map_err(|e| StoreError::NotCommitted(e.to_string()))?;
@@ -132,16 +129,97 @@ impl GateHolds {
         self.effects.read(|effects| effects.of(tool))
     }
 
+    /// The hold saved under `key`.
+    pub fn held(&self, key: &str) -> Option<Hold> {
+        self.state.read(|state| state.holds.get(key).cloned())
+    }
+
+    /// Every saved hold, by key.
+    pub fn holds(&self) -> Vec<(String, Hold)> {
+        self.state.read(|state| {
+            state
+                .holds
+                .iter()
+                .map(|(key, hold)| (key.clone(), hold.clone()))
+                .collect()
+        })
+    }
+
+    /// Holds answered to run that no live caller of this instance may still
+    /// run: claimed, or loaded from before a restart. Their outcome is unknown.
     pub fn uncertain_holds(&self) -> Vec<String> {
         let resolved = self.resolved.get();
         self.state.read(|state| {
             state
                 .holds
                 .iter()
-                .filter(|(_, entry)| !entry.resolved && !resolved.contains(entry.call_id.as_str()))
+                .filter(|(key, hold)| {
+                    matches!(hold, Hold::Running { .. }) && !resolved.contains(key.as_str())
+                })
                 .map(|(key, _)| key.clone())
                 .collect()
         })
+    }
+
+    /// Saves the hold `next` decides for `key`, runs `saved`, then publishes
+    /// the hold. `next` returning no hold writes nothing.
+    async fn journal<T>(
+        &self,
+        key: &str,
+        next: impl FnOnce(Option<&Hold>) -> Result<(Option<Hold>, T), HoldError>,
+        saved: impl FnOnce(&T),
+    ) -> Result<T, LedgerError> {
+        let _writer = self
+            .writer
+            .acquire_within(std::future::pending::<()>())
+            .await
+            .map_err(journal)?;
+        self.facts
+            .verify_fence()
+            .await
+            .map_err(|e| journal(stored(e)))?;
+        if *self.stale.get() {
+            self.state.set(
+                load(&self.store, &self.hold_session)
+                    .await
+                    .map_err(journal)?,
+            );
+            self.stale.set(false);
+        }
+        let current = self.state.get();
+        let existing = current.holds.get(key);
+        let (hold, decided) = next(existing).map_err(LedgerError::Hold)?;
+        let Some(hold) = hold else {
+            return Ok(decided);
+        };
+        if !hold.follows(existing) {
+            return Err(journal(format!(
+                "hold `{key}` rejected invalid transition to phase `{}`",
+                hold.phase()
+            )));
+        }
+        let mut state = HoldState::clone(&current);
+        state.version += 1;
+        state.holds.insert(key.to_owned(), hold);
+        self.stale.set(true);
+        self.persist(&state).await.map_err(journal)?;
+        saved(&decided);
+        self.state.set(state);
+        self.stale.set(false);
+        Ok(decided)
+    }
+}
+
+async fn load(store: &SharedGates, session: &Session) -> Result<HoldState, StoreError> {
+    let records = store.records().await?;
+    match records.into_iter().find(|(id, _)| id == session.id()) {
+        Some((_, body)) => serde_json::from_slice::<HoldState>(&body).map_err(|error| {
+            StoreError::Backend(format!(
+                "corrupt gate hold record for {}: {error}",
+                session.id()
+            ))
+        }),
+        None => Ok(HoldState::default()),
     }
 }
 
@@ -153,39 +231,19 @@ impl HoldLedger for GateHolds {
         card: &'a RawValue,
     ) -> HostFuture<'a, Result<(), LedgerError>> {
         Box::pin(async move {
-            self.facts
-                .verify_fence()
-                .await
-                .map_err(|e| LedgerError::Journal(stored(e).to_string()))?;
-
-            let existing = self.state.read(|s| s.holds.contains_key(key));
-            if existing {
-                return Err(LedgerError::Hold(HoldError::Answered {
-                    key: key.to_owned(),
-                    answered: nanocode_turnlog::Answered::Approved,
-                }));
-            }
-
-            let entry = HeldEntry {
-                call_id: call.call_id.to_owned(),
-                tool: call.tool.to_owned(),
-                input: RawValue::from_string(call.input.get().to_owned())
-                    .map_err(|e| LedgerError::Journal(e.to_string()))?,
-                card: card.to_owned(),
-                turn: call.turn_id.map(str::to_owned),
-                resolved: false,
+            let held = HeldCall {
+                call_id: call.call_id,
+                card,
+                input: call.input,
+                tool: call.tool,
+                turn: call.turn_id,
             };
-
-            let new_state = self.state.update(|state| {
-                state.version += 1;
-                state.holds.insert(key.to_owned(), entry.clone());
-                state.clone()
-            });
-
-            self.persist(&new_state)
-                .await
-                .map_err(|e| LedgerError::Journal(e.to_string()))?;
-            Ok(())
+            self.journal(
+                key,
+                |existing| Hold::hold(existing, key, &held).map(|hold| (hold, ())),
+                |()| {},
+            )
+            .await
         })
     }
 
@@ -195,70 +253,45 @@ impl HoldLedger for GateHolds {
         answer: Answer,
     ) -> HostFuture<'a, Result<Resumption, LedgerError>> {
         Box::pin(async move {
-            self.facts
-                .verify_fence()
-                .await
-                .map_err(|e| LedgerError::Journal(stored(e).to_string()))?;
-
-            let entry = self.state.read(|s| s.holds.get(key).cloned());
-            let Some(entry) = entry else {
-                return Err(LedgerError::Hold(HoldError::Unknown {
-                    key: key.to_owned(),
-                }));
-            };
-
-            if entry.resolved {
-                return Ok(Resumption::Answered {
-                    answer,
-                    call_id: entry.call_id,
-                    tool: entry.tool,
-                });
-            }
-
-            let input = match &answer {
-                Answer::Edited { input } => input.clone(),
-                _ => entry.input.clone(),
-            };
-
-            let new_state = self.state.update(|state| {
-                state.version += 1;
-                if let Some(held) = state.holds.get_mut(key) {
-                    held.resolved = true;
-                }
-                state.clone()
-            });
-
-            self.persist(&new_state)
-                .await
-                .map_err(|e| LedgerError::Journal(e.to_string()))?;
-
-            self.resolved.update(|resolved| {
-                resolved.insert(key.to_owned());
-            });
-
-            Ok(Resumption::Run {
-                call_id: entry.call_id,
-                input,
-                tool: entry.tool,
-            })
+            // The key is resolved before the running hold is published, so no
+            // reader sees that hold as uncertain while its caller may still run it.
+            self.journal(
+                key,
+                |existing| {
+                    Hold::resolve(existing, key, answer)
+                        .map(|(hold, resumed)| (Some(hold), resumed))
+                },
+                |resumed| {
+                    if matches!(resumed, Resumption::Run { .. }) {
+                        self.resolved.update(|resolved| {
+                            resolved.insert(key.to_owned());
+                        });
+                    }
+                },
+            )
+            .await
         })
     }
 
+    /// The one resolved, unclaimed hold answered for `call_id`. Two such holds
+    /// are ambiguous, so neither runs.
     fn running<'a>(&'a self, call_id: &'a str) -> HostFuture<'a, Option<Running>> {
         let resolved = self.resolved.get();
+        let state = self.state.get();
         Box::pin(async move {
-            self.state.read(|state| {
-                state
-                    .holds
-                    .iter()
-                    .find(|(_, entry)| entry.call_id == call_id && !entry.resolved)
-                    .and_then(|(key, entry)| {
-                        resolved.contains(key).then(|| Running {
-                            input: entry.input.clone(),
-                            key: key.clone(),
-                        })
-                    })
-            })
+            let mut runnable = state.holds.iter().filter_map(|(key, hold)| match hold {
+                Hold::Running {
+                    call_id: held,
+                    input,
+                    ..
+                } if held == call_id && resolved.contains(key) => Some(Running {
+                    input: input.clone(),
+                    key: key.clone(),
+                }),
+                _ => None,
+            });
+            let first = runnable.next()?;
+            runnable.next().is_none().then_some(first)
         })
     }
 
@@ -268,28 +301,14 @@ impl HoldLedger for GateHolds {
 
     fn release<'a>(&'a self, key: &'a str) -> HostFuture<'a, Result<(), LedgerError>> {
         Box::pin(async move {
-            self.facts
-                .verify_fence()
-                .await
-                .map_err(|e| LedgerError::Journal(stored(e).to_string()))?;
-
-            let changed = self
-                .state
-                .read(|s| s.holds.get(key).is_some_and(|e| !e.resolved));
-
-            if changed {
-                let new_state = self.state.update(|state| {
-                    state.version += 1;
-                    if let Some(held) = state.holds.get_mut(key) {
-                        held.resolved = true;
-                    }
-                    state.clone()
-                });
-                self.persist(&new_state)
-                    .await
-                    .map_err(|e| LedgerError::Journal(e.to_string()))?;
-            }
-            Ok(())
+            self.journal(
+                key,
+                |existing| Hold::release(existing, key).map(|hold| (Some(hold), ())),
+                |()| {
+                    self.resolved.update(|resolved| resolved.remove(key));
+                },
+            )
+            .await
         })
     }
 }
