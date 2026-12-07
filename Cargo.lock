@@ -225,6 +225,7 @@ dependencies = [
  "nanocode-platform",
  "nanocode-process-contracts",
  "nanocode-scope",
+ "nanocode-store-sqlite",
  "nanocode-subagents",
  "nanocode-sync",
  "nanocode-tool-contracts",
