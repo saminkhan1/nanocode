@@ -1181,6 +1181,7 @@ fn persistent_recipe(
                 )
                 .with_lineage(lineage);
                 record.provider.clone_from(&spec.options.provider);
+                record.instructions = spec.settings.instructions.as_deref().map(str::to_owned);
                 spec.durable_state =
                     Some(store.prepare_session(record).await.map_err(catalog_error)?);
             }
@@ -1581,12 +1582,22 @@ impl AgentRuntime {
             .harness_model(model.clone())
             .thinking(thinking);
         options.provider.clone_from(&record.provider);
+        let instructions = record
+            .instructions
+            .as_deref()
+            .filter(|_| {
+                !crate::router::sim::mutated(crate::router::sim::Mutation::ReopenDropsInstructions)
+            })
+            .map(Arc::from);
         let spec = AgentSpec {
             parent: None,
             options,
             model,
             thinking,
-            settings: Settings::default(),
+            settings: Settings {
+                instructions,
+                ..Settings::default()
+            },
             spawn_factory: self.spawn_factory(),
             host_context: None,
             checkpoint: None,

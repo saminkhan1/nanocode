@@ -38,6 +38,9 @@ pub struct SessionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial: Option<InitialSettings>,
 
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inherited_transcript: Vec<nanocode_agent_core::input::PromptMessage>,
 
@@ -101,6 +104,7 @@ impl SessionRecord {
             branch: None,
             start_checkpoint: None,
             initial: None,
+            instructions: None,
             inherited_transcript: Vec::new(),
             metadata: BTreeMap::new(),
             has_events: false,
@@ -157,6 +161,7 @@ impl SessionRecord {
             branch: None,
             start_checkpoint: None,
             initial: None,
+            instructions: self.instructions.clone(),
             inherited_transcript: Vec::new(),
             metadata: BTreeMap::new(),
             has_events: false,
@@ -202,6 +207,7 @@ impl SessionRecord {
                 .start_checkpoint
                 .or_else(|| self.start_checkpoint.clone()),
             initial: next.initial.or(self.initial),
+            instructions: next.instructions.or_else(|| self.instructions.clone()),
             inherited_transcript: if next.inherited_transcript.is_empty() {
                 self.inherited_transcript.clone()
             } else {
@@ -1985,6 +1991,7 @@ mod store {
                 branch: None,
                 start_checkpoint: None,
                 initial: None,
+                instructions: None,
                 inherited_transcript: Vec::new(),
                 metadata: BTreeMap::new(),
                 has_events: false,

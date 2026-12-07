@@ -9,6 +9,7 @@ mod notices;
 mod output;
 mod placement;
 mod prefix;
+mod reopen;
 mod retry;
 mod steers;
 mod streak;
@@ -119,10 +120,11 @@ pub enum AntigravityMutation {
     ClearingSkipped,
     CompactionAdvancesOnResume,
     CodeModeReminded,
+    ReopenDropsInstructions,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 52] = [
+    const ALL: [Self; 53] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -175,6 +177,7 @@ impl AntigravityMutation {
         Self::ClearingSkipped,
         Self::CompactionAdvancesOnResume,
         Self::CodeModeReminded,
+        Self::ReopenDropsInstructions,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -237,6 +240,7 @@ impl AntigravityMutation {
             Self::ClearingSkipped => "antigravity_clearing_skipped",
             Self::CompactionAdvancesOnResume => "antigravity_compaction_advances_on_resume",
             Self::CodeModeReminded => "antigravity_code_mode_reminded",
+            Self::ReopenDropsInstructions => "antigravity_reopen_drops_instructions",
         }
     }
 
@@ -293,7 +297,8 @@ impl AntigravityMutation {
             | Self::StepsRepeat
             | Self::EnvironmentDropped
             | Self::RedispatchOnResume
-            | Self::RecoverSkipped => Production::None,
+            | Self::RecoverSkipped
+            | Self::ReopenDropsInstructions => Production::None,
         }
     }
 
@@ -358,7 +363,17 @@ impl AntigravityMutation {
             | Self::SessionPathsBeforeInstructions
             | Self::ClearingSkipped
             | Self::CompactionAdvancesOnResume
-            | Self::CodeModeReminded => Types::None,
+            | Self::CodeModeReminded
+            | Self::ReopenDropsInstructions => Types::None,
+        }
+    }
+
+    const fn router(self) -> nanocode::router_sim::Mutation {
+        match self {
+            Self::ReopenDropsInstructions => {
+                nanocode::router_sim::Mutation::ReopenDropsInstructions
+            }
+            _ => nanocode::router_sim::Mutation::None,
         }
     }
 
@@ -1353,6 +1368,7 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     nanocode_agent_types::sim::mutate(mutation.types());
     nanocode_backend_antigravity_tools::sim::mutate(mutation.tools());
     nanocode_gates::sim::mutate(mutation.gates());
+    nanocode::router_sim::mutate(mutation.router());
     let mut rng = Rng::derive(seed, "antigravity_durable cases");
     let mut stats = AntigravityStats {
         seeds: 1,
@@ -1448,6 +1464,12 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    let (calls, errors) = reopen::simulate(seed);
+    stats.cases += 1;
+    stats.epochs += 2;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
     let (calls, errors) = clearing::simulate(seed);
     stats.cases += 2;
     stats.epochs += 2;
@@ -1472,6 +1494,7 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     nanocode_agent_types::sim::mutate(Types::None);
     nanocode_backend_antigravity_tools::sim::mutate(ToolsMutation::None);
     nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
+    nanocode::router_sim::mutate(nanocode::router_sim::Mutation::None);
     Outcome {
         digest,
         stats,
