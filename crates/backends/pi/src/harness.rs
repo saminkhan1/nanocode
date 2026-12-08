@@ -328,9 +328,28 @@ impl RuntimeBackend for PiHarness {
                 .or_else(|| spec.options.session_id.clone())
                 .unwrap_or_else(|| format!("pi-{}", nanocode_platform::uuid_v4()));
 
+            let lineage = spec
+                .checkpoint
+                .as_ref()
+                .map(|checkpoint| checkpoint.lineage().clone())
+                .or_else(|| {
+                    spec.parent.as_ref().map(|parent| {
+                        Lineage::new(
+                            parent.root_session_id(),
+                            Some(parent.session_id().to_owned()),
+                            Origin::Subagent,
+                            1,
+                        )
+                    })
+                })
+                .unwrap_or_else(|| Lineage::root(session_id.clone()));
+
             let workspace = spec
                 .spawn_factory
-                .working_directory(&session_id)?
+                .working_directory(&nanocode_tool_host::SessionEnvironment::new(
+                    &session_id,
+                    &lineage.root_session_id,
+                ))?
                 .map_or(workspace, Arc::from);
 
             let (durable, durable_journal, durable_store, fact_log, initial_fold, stored_messages) =
@@ -390,22 +409,6 @@ impl RuntimeBackend for PiHarness {
             } else {
                 Vec::new()
             };
-
-            let lineage = spec
-                .checkpoint
-                .as_ref()
-                .map(|checkpoint| checkpoint.lineage().clone())
-                .or_else(|| {
-                    spec.parent.as_ref().map(|parent| {
-                        Lineage::new(
-                            parent.root_session_id(),
-                            Some(parent.session_id().to_owned()),
-                            Origin::Subagent,
-                            1,
-                        )
-                    })
-                })
-                .unwrap_or_else(|| Lineage::root(session_id.clone()));
 
             let (backend_runtime, events) = BackendRuntime::new(session_id.clone());
             let handle = AgentHandle::new(

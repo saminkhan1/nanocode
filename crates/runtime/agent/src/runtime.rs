@@ -344,7 +344,10 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
     #[must_use]
     pub fn working_directory_resolver<F>(mut self, resolve: F) -> Self
     where
-        F: Fn(&str) -> Result<Option<PathBuf>> + Send + Sync + 'static,
+        F: Fn(&nanocode_tool_host::SessionEnvironment) -> Result<Option<PathBuf>>
+            + Send
+            + Sync
+            + 'static,
     {
         self.data.working_directory = Some(Arc::new(resolve));
         self
@@ -1062,8 +1065,23 @@ impl RuntimeBackend for Registered {
                 .map(|state| state.state_id())
                 .or_else(|| spec.checkpoint.as_ref().map(SessionCheckpoint::session_id))
                 .or(spec.options.session_id.as_deref());
+            let root = spec
+                .durable_state
+                .as_ref()
+                .and_then(|state| state.described_record())
+                .map(|record| record.lineage.root_session_id.as_str())
+                .or_else(|| {
+                    spec.checkpoint
+                        .as_ref()
+                        .map(|checkpoint| checkpoint.lineage().root_session_id.as_str())
+                })
+                .or_else(|| spec.parent.as_ref().map(AgentHandle::root_session_id));
             let workspace = session_id
-                .map(|id| spec.spawn_factory.working_directory(id))
+                .map(|id| {
+                    spec.spawn_factory.working_directory(
+                        &nanocode_tool_host::SessionEnvironment::new(id, root.unwrap_or(id)),
+                    )
+                })
                 .transpose()?
                 .flatten()
                 .map_or(workspace, Arc::from);

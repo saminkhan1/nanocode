@@ -299,7 +299,10 @@ impl std::fmt::Debug for ChildJournal {
 }
 
 pub trait AgentFactory: Send + Sync + 'static {
-    fn working_directory(&self, _session_id: &str) -> Result<Option<std::path::PathBuf>> {
+    fn working_directory(
+        &self,
+        _session: &nanocode_home::SessionEnvironment,
+    ) -> Result<Option<std::path::PathBuf>> {
         Ok(None)
     }
 

@@ -275,10 +275,6 @@ impl AntigravityHarness {
                 ))
             });
         let recipe_workspace = Arc::clone(&workspace);
-        let workspace = spec
-            .spawn_factory
-            .working_directory(&session)?
-            .map_or(workspace, Arc::from);
         let mut fresh = false;
         let connection = self
             .connection
@@ -404,6 +400,13 @@ impl AntigravityHarness {
                 })
             })
             .unwrap_or_else(|| Lineage::root(session.clone()));
+        let workspace = spec
+            .spawn_factory
+            .working_directory(&nanocode_home::SessionEnvironment::new(
+                &session,
+                &lineage.root_session_id,
+            ))?
+            .map_or(workspace, Arc::from);
         let profile = Profile::for_model(model.as_str()).with_level(level(&model, thinking));
         let root = spec.parent.as_ref().map_or_else(
             || session.clone(),

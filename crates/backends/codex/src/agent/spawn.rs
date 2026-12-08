@@ -147,7 +147,11 @@ pub(super) fn spawn_agent_driver(
 ) -> Result<(Agent, AgentEvents)> {
     let session_id_text = session_id.to_string();
     if let Some(factory) = &spawner.spawn_factory
-        && let Some(directory) = factory.working_directory(&session_id_text)?
+        && let Some(directory) =
+            factory.working_directory(&nanocode_home::SessionEnvironment::new(
+                &session_id_text,
+                &spawner.lineage.root_session_id,
+            ))?
     {
         let directory = directory.into_os_string().into_string().map_err(|path| {
             NanocodeError::WorkspaceNotUtf8 {

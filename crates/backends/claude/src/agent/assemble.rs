@@ -37,8 +37,14 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         recipe,
         state: Atom::new(Weak::new()),
     });
+    let root_session_id = builder.lineage.as_ref().map_or_else(
+        || session_id.clone(),
+        |lineage| lineage.root_session_id.clone(),
+    );
     if let Some(factory) = &builder.spawn_factory
-        && let Some(directory) = factory.working_directory(&session_id)?
+        && let Some(directory) = factory.working_directory(
+            &nanocode_home::SessionEnvironment::new(&session_id, &root_session_id),
+        )?
     {
         builder.workspace = directory.into_os_string().into_string().map_err(|path| {
             NanocodeError::WorkspaceNotUtf8 {
@@ -81,14 +87,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         selected_model,
         native_factory.clone(),
     )
-    .with_root_session_id(
-        builder
-            .lineage
-            .as_ref()
-            .map_or(session_id.as_str(), |lineage| {
-                lineage.root_session_id.as_str()
-            }),
-    )
+    .with_root_session_id(root_session_id.as_str())
     .with_origin(
         builder
             .lineage

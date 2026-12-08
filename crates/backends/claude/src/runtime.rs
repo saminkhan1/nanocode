@@ -278,7 +278,7 @@ impl RuntimeBackend for ClaudeHarness {
                 .map(|state| state.shared_store());
             builder = builder.tools_factory(move |handle| {
                 let root = placement
-                    .working_directory(handle.session_id())?
+                    .working_directory(&handle.session_environment())?
                     .unwrap_or_else(|| root.clone());
                 let selected = tools
                     .as_ref()

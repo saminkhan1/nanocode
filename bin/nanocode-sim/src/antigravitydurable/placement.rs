@@ -3,6 +3,7 @@ use nanocode::claude::transport::{
     HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport,
 };
 use nanocode::{Agent, ModelSelection, agent::SpawnOptions};
+use nanocode_home::SessionEnvironment;
 use nanocode_process_contracts::{
     ExecCommand, ExecCommandResult, ProcessFuture, ShellExecutor, WriteStdin,
 };
@@ -24,6 +25,9 @@ const READ: &str = "Read workspace.txt";
 struct Placement {
     next: Atom<PathBuf>,
     sessions: Atom<BTreeMap<String, PathBuf>>,
+    /// Places only the sessions it started and, through their lineage root, their children, the way a host
+    /// that tracks its own root sessions does. Otherwise every session gets the next directory on first sight.
+    by_root: bool,
 }
 
 impl Placement {
@@ -31,16 +35,32 @@ impl Placement {
         Self {
             next: Atom::new(PathBuf::from(path)),
             sessions: Atom::new(BTreeMap::new()),
+            by_root: false,
         }
     }
 
-    fn directory(&self, session: &str) -> PathBuf {
-        self.sessions.update(|sessions| {
+    fn by_root(root: &str, path: &str) -> Self {
+        Self {
+            next: Atom::new(PathBuf::from(path)),
+            sessions: Atom::new(BTreeMap::from([(root.to_owned(), PathBuf::from(path))])),
+            by_root: true,
+        }
+    }
+
+    fn directory(&self, session: &SessionEnvironment) -> Option<PathBuf> {
+        if self.by_root {
+            let sessions = self.sessions.get();
+            return sessions
+                .get(session.session_id())
+                .or_else(|| sessions.get(session.root_session_id()))
+                .cloned();
+        }
+        Some(self.sessions.update(|sessions| {
             sessions
-                .entry(session.to_owned())
+                .entry(session.session_id().to_owned())
                 .or_insert_with(|| self.next.get().as_ref().clone())
                 .clone()
-        })
+        }))
     }
 }
 
@@ -311,7 +331,9 @@ fn runtime_for(
     let builder = Nanocode::builder()
         .tools_factory(move |handle| {
             nanocode::antigravity::host_tools(
-                tools_placement.directory(handle.session_id()),
+                tools_placement
+                    .directory(&handle.session_environment())
+                    .unwrap_or_else(|| PathBuf::from(RUNTIME)),
                 PathBuf::from("/nanocode-sim/placement/log"),
                 Arc::new(NoFiles),
                 Arc::new(ProbeShell(Arc::clone(&writes))),
@@ -330,13 +352,13 @@ fn runtime_for(
         .for_backend::<Gemini>()
         .model(MODEL);
     let builder = if placed && mutation != AntigravityMutation::IgnorePlacementResolver {
-        builder.working_directory_resolver(move |session_id: &str| {
-            Ok(Some(placement.directory(session_id)))
+        builder.working_directory_resolver(move |session: &SessionEnvironment| {
+            Ok(placement.directory(session))
         })
     } else if placed {
         builder
     } else {
-        builder.working_directory_resolver(|_session_id: &str| Ok(None))
+        builder.working_directory_resolver(|_session: &SessionEnvironment| Ok(None))
     };
     builder.build().map_err(|error| error.to_string())
 }
@@ -402,6 +424,77 @@ async fn children(fork: &Agent, placement: &Placement) -> Result<(), String> {
     placement.next.set(PathBuf::from(CHILD));
     let (own, _) = child.spawn().await.map_err(|error| error.to_string())?;
     check(&own, "child with its own placement", CHILD_TEXT).await?;
+    Ok(())
+}
+
+/// A host that placed only the root session it started: every child, of any family, and a child's own child
+/// report that root as their lineage, so each runs in the root's directory.
+async fn lineage_case(
+    model: Arc<ProbeModel>,
+    media: &Media,
+    mutation: AntigravityMutation,
+    root_model: ModelSelection,
+) -> Result<(), String> {
+    let writes_before = model.writes.get().len();
+    let (store, _facts) = media.open(Store::Kv).await?;
+    let root_id = nanocode_platform::uuid_v7().to_string();
+    let placement = Arc::new(Placement::by_root(&root_id, OVERRIDE));
+    let runtime = runtime_for(Arc::clone(&model), store, Some(placement), mutation)?;
+    let (root, _) = runtime
+        .spawn()
+        .session_id(&root_id)
+        .harness_model(root_model)
+        .build()
+        .await
+        .map_err(|error| error.to_string())?;
+    context(&root, OVERRIDE).await?;
+    check(&root, "placed root", OVERRIDE_TEXT).await?;
+    for (label, options) in [
+        ("same-harness", SpawnOptions::new()),
+        (
+            "Antigravity",
+            SpawnOptions::new().harness_model(AntigravityHarness::selection(MODEL)),
+        ),
+        (
+            "Claude",
+            SpawnOptions::new()
+                .harness_model(ModelSelection::Claude(nanocode::ClaudeModel::Haiku55)),
+        ),
+        (
+            "Codex",
+            SpawnOptions::new().harness_model(ModelSelection::Codex(nanocode::codex::Model::Luna)),
+        ),
+    ] {
+        let (child, _) = root
+            .spawn_with(options)
+            .await
+            .map_err(|error| error.to_string())?;
+        context(&child, OVERRIDE).await?;
+        check(
+            &child,
+            &format!("{label} child of a placed root"),
+            OVERRIDE_TEXT,
+        )
+        .await?;
+        let (grandchild, _) = child.spawn().await.map_err(|error| error.to_string())?;
+        context(&grandchild, OVERRIDE).await?;
+        check(
+            &grandchild,
+            &format!("child of a {label} child"),
+            OVERRIDE_TEXT,
+        )
+        .await?;
+    }
+    let writes = model.writes.get();
+    if writes.len() != writes_before + 9
+        || writes[writes_before..]
+            .iter()
+            .any(|path| path.parent() != Some(Path::new(OVERRIDE)))
+    {
+        return Err(format!(
+            "placement: unexpected lineage shell writes {writes:?}"
+        ));
+    }
     Ok(())
 }
 
@@ -554,6 +647,16 @@ async fn run(
         run_case(Arc::clone(&model), media, mutation, source_model)
             .await
             .map_err(|error| format!("{label} placement: {error}"))?;
+    }
+    for root_model in [
+        ModelSelection::Codex(nanocode::codex::Model::Luna),
+        ModelSelection::Claude(nanocode::ClaudeModel::Haiku55),
+        AntigravityHarness::selection(MODEL),
+    ] {
+        let label = root_model.to_string();
+        lineage_case(Arc::clone(&model), media, mutation, root_model)
+            .await
+            .map_err(|error| format!("{label} lineage placement: {error}"))?;
     }
     Ok(())
 }
