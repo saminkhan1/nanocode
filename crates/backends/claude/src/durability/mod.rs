@@ -331,6 +331,10 @@ async fn import_payload(
 
 impl ClaudeBuilder {
     async fn folded(self, state: DurableSession) -> AgentResult<Self> {
+        let builder = match state.known_record() {
+            Some(record) => self.lineage(record.lineage.clone()),
+            None => self,
+        };
         let bounded = state.memory_budget().is_bounded();
         let log = state.facts().ok_or_else(|| {
             agent_error(nanocode_durability::Error::InvalidState(
@@ -375,7 +379,7 @@ impl ClaudeBuilder {
             kept: nanocode_sync::AtomMap::default(),
         });
         let execution = Arc::clone(&policy);
-        let (builder, synced, synced_stamp) = self
+        let (builder, synced, synced_stamp) = builder
             .child_journal(journal)
             .folded_execution_policy(policy, restored)?;
         if let Some(facts) = &execution.facts {

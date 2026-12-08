@@ -464,6 +464,7 @@ impl fmt::Debug for WeakAgent {
 pub struct AgentHandle {
     pub(super) session_id: Arc<str>,
     root_session_id: Arc<str>,
+    parent_session_id: Option<Arc<str>>,
     origin: crate::Origin,
     pub(super) model: crate::ModelSelection,
     native_model_id: Arc<str>,
@@ -481,6 +482,7 @@ impl AgentHandle {
         let session_id: Arc<str> = session_id.into();
         Self {
             root_session_id: Arc::clone(&session_id),
+            parent_session_id: None,
             origin: crate::Origin::Root,
             session_id,
             model: model.clone(),
@@ -514,8 +516,10 @@ impl AgentHandle {
     }
 
     #[must_use]
-    pub fn with_root_session_id(mut self, root_session_id: impl Into<Arc<str>>) -> Self {
-        self.root_session_id = root_session_id.into();
+    pub fn with_lineage(mut self, lineage: &crate::Lineage) -> Self {
+        self.root_session_id = Arc::from(lineage.root_session_id.as_str());
+        self.parent_session_id = lineage.parent_session_id.as_deref().map(Arc::from);
+        self.origin = lineage.origin;
         self
     }
 
@@ -524,9 +528,13 @@ impl AgentHandle {
     }
 
     #[must_use]
-    pub const fn with_origin(mut self, origin: crate::Origin) -> Self {
-        self.origin = origin;
-        self
+    pub fn child_lineage(&self) -> crate::Lineage {
+        crate::Lineage::new(
+            self.root_session_id.as_ref(),
+            Some(self.session_id.to_string()),
+            crate::Origin::Subagent,
+            1,
+        )
     }
 
     pub const fn origin(&self) -> crate::Origin {
@@ -536,6 +544,7 @@ impl AgentHandle {
     #[must_use]
     pub fn session_environment(&self) -> nanocode_home::SessionEnvironment {
         nanocode_home::SessionEnvironment::new(&self.session_id, &self.root_session_id)
+            .with_parent_session_id(self.parent_session_id.as_deref())
     }
 
     #[must_use]

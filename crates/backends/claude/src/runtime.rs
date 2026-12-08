@@ -337,6 +337,9 @@ impl RuntimeBackend for ClaudeHarness {
             });
             builder = builder
                 .code_only(!direct && !mixed && (cfg!(not(target_family = "wasm")) || remote));
+            if let Some(parent) = &spec.parent {
+                builder = builder.lineage(parent.child_lineage());
+            }
             if let Some(checkpoint) = spec.checkpoint {
                 builder = builder.resume(checkpoint)?;
             }

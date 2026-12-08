@@ -292,6 +292,9 @@ impl RuntimeBackend for CodexHarness {
             if spec.options.stateless_http {
                 builder = builder.stateless_http();
             }
+            if let Some(parent) = &spec.parent {
+                builder = builder.lineage(parent.child_lineage());
+            }
             if let Some(checkpoint) = spec.checkpoint {
                 builder = builder.resume(checkpoint)?;
             }

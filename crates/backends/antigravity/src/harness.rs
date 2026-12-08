@@ -378,40 +378,19 @@ impl AntigravityHarness {
             initial_notice.filter(|_| stored.is_none() && imported.is_none() && fresh);
         let committed = stored.is_some() || imported.is_some() || !fresh;
         let lineage = explicit
-            .or_else(|| {
-                durable
-                    .as_ref()
-                    .and_then(|durable| durable.record.as_ref())
-                    .map(|record| record.lineage.clone())
-            })
+            .or_else(|| durable.as_ref().and_then(|durable| durable.lineage.clone()))
             .or_else(|| {
                 spec.checkpoint
                     .as_ref()
                     .map(|checkpoint| checkpoint.lineage().clone())
             })
-            .or_else(|| {
-                spec.parent.as_ref().map(|parent| {
-                    Lineage::new(
-                        parent.root_session_id(),
-                        Some(parent.session_id().to_owned()),
-                        nanocode_agent_core::Origin::Subagent,
-                        1,
-                    )
-                })
-            })
+            .or_else(|| spec.parent.as_ref().map(AgentHandle::child_lineage))
             .unwrap_or_else(|| Lineage::root(session.clone()));
         let workspace = spec
             .spawn_factory
-            .working_directory(&nanocode_home::SessionEnvironment::new(
-                &session,
-                &lineage.root_session_id,
-            ))?
+            .working_directory(&lineage.environment(&session))?
             .map_or(workspace, Arc::from);
         let profile = Profile::for_model(model.as_str()).with_level(level(&model, thinking));
-        let root = spec.parent.as_ref().map_or_else(
-            || session.clone(),
-            |parent| parent.root_session_id().to_owned(),
-        );
         let factory = Arc::new(crate::factory::AntigravityFactory::new(
             crate::factory::Recipe {
                 harness: self.clone(),
@@ -444,8 +423,7 @@ impl AntigravityHarness {
             model.clone(),
             Arc::clone(&factory) as Arc<dyn nanocode_agent_core::backend::AgentFactory>,
         )
-        .with_root_session_id(root)
-        .with_origin(lineage.origin)
+        .with_lineage(&lineage)
         .with_spawn_factory(spec.spawn_factory.clone())
         .with_child_journal(durable.as_ref().map(|durable| durable.journal.clone()));
         let app_data = self
@@ -648,6 +626,7 @@ struct Acquired {
     pages: Option<crate::pages::Pages>,
     initial: Option<Thinking>,
     record: Option<nanocode_durability::SessionRecord>,
+    lineage: Option<Lineage>,
 }
 
 async fn acquire(
@@ -705,6 +684,7 @@ async fn acquire(
         stored,
         pages,
         initial,
+        lineage: record.as_ref().map(|record| record.lineage.clone()),
         record,
     })
 }
@@ -736,6 +716,7 @@ async fn acquire_facts(state: nanocode_durability::DurableSession) -> Result<Acq
     };
     let (owner, _) = journal.acquire_agent().await.map_err(agent_error)?;
     Ok(Acquired {
+        lineage: state.known_record().map(|record| record.lineage.clone()),
         log: state.facts(),
         only: true,
         owner,

@@ -148,10 +148,7 @@ pub(super) fn spawn_agent_driver(
     let session_id_text = session_id.to_string();
     if let Some(factory) = &spawner.spawn_factory
         && let Some(directory) =
-            factory.working_directory(&nanocode_home::SessionEnvironment::new(
-                &session_id_text,
-                &spawner.lineage.root_session_id,
-            ))?
+            factory.working_directory(&spawner.lineage.environment(&session_id_text))?
     {
         let directory = directory.into_os_string().into_string().map_err(|path| {
             NanocodeError::WorkspaceNotUtf8 {
@@ -175,8 +172,7 @@ pub(super) fn spawn_agent_driver(
             conversation_id: Arc::clone(&spawner.lineage_id),
         }),
     )
-    .with_root_session_id(origin.lineage.root_session_id.as_str())
-    .with_origin(origin.lineage.origin);
+    .with_lineage(&origin.lineage);
     if let Some(factory) = &spawner.spawn_factory {
         child_handle = child_handle.with_spawn_factory(factory.clone());
     }

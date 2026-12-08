@@ -223,6 +223,9 @@ pub(super) async fn keep_only_facts<F>(
     builder = builder
         .child_journal(state.child_journal())
         .inlined_images();
+    if let Some(record) = state.known_record() {
+        builder = builder.lineage(record.lineage.clone());
+    }
     if builder.explicit_session_id().is_none()
         && let Ok(session_id) = state_id.parse::<SessionId>()
     {
