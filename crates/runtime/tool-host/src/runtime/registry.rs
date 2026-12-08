@@ -307,6 +307,12 @@ impl ToolRegistry {
     ) -> ToolOutput {
         let call_id = context.call_id();
         let output = self.dispatch_nested(name, input, context).await;
+        self.gated_nested(call_id, name, output).await
+    }
+
+    /// A nested call's output as its cell gets it, whether the call ran or was recovered: the gate sees it
+    /// (`after_nested`) and may replace it (`project`) before the cell reads it.
+    async fn gated_nested(&self, call_id: &str, name: &str, output: ToolOutput) -> ToolOutput {
         match &self.effect_gate {
             Some(gate)
                 if gate.effect(name).needs_row()
@@ -516,7 +522,23 @@ impl ToolRegistry {
         }
     }
 
+    /// A nested call that was running when its cell's host went away, recovered (from its hand, tool or provider)
+    /// and gated like one that ran, so a recovered cell never reads output the gate would withhold.
     fn recover_nested<'a>(
+        &'a self,
+        name: &'a str,
+        input: Value,
+        context: ToolContext<'a>,
+    ) -> Option<crate::embedded::HostFuture<'a, Option<ToolOutput>>> {
+        let call_id = context.call_id();
+        let recovered = self.recover_nested_raw(name, input, context)?;
+        Some(Box::pin(async move {
+            let output = recovered.await?;
+            Some(self.gated_nested(call_id, name, output).await)
+        }))
+    }
+
+    fn recover_nested_raw<'a>(
         &'a self,
         name: &'a str,
         input: Value,

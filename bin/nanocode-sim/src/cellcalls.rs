@@ -1,4 +1,5 @@
 mod lazy;
+mod recovered;
 mod withheld;
 
 use std::{
@@ -2067,6 +2068,12 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         let clock = Clock::new();
         crate::host::entered(seed, &clock, || projected_outputs(seed, mutation, &clock))
     };
+    let recovered = {
+        let clock = Clock::new();
+        crate::host::entered(seed, &clock, || {
+            recovered::recovered_outputs(seed, mutation, &clock)
+        })
+    };
     crate::host::enter(seed, &Clock::new());
     let mut host = EmbeddedHost::spawn().expect("the embedded host starts");
     let mut digest = fnv(FNV_OFFSET, shape.as_bytes());
@@ -2083,6 +2090,7 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         .and_then(|()| lazy)
         .and_then(|()| gated)
         .and_then(|()| projected)
+        .and_then(|()| recovered)
         .and_then(|()| withheld::turns(seed, mutation))
         .and_then(|()| root_recovery(seed, mutation))
         .and_then(|()| held_journals(seed, mutation))
