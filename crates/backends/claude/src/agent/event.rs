@@ -445,6 +445,16 @@ mod tests {
             ),
             (&json!(true), &marker)
         );
+        let other = json!({"outcome": error, "outcome_unknown": false});
+        let call = json!({"output": "ok", "structured_result": other, "success": true});
+        let nested = serde_json::to_value(NestedToolResult::new(
+            "c3",
+            "mcp__fake__echo",
+            &call,
+            &Value::Null,
+        ))
+        .unwrap();
+        assert_eq!(nested["structured_result"], Value::Null);
     }
 
     #[test]

@@ -44,8 +44,8 @@ pub fn image_reference(value: &Value) -> Value {
     let reference: Map<String, Value> = [
         ("image_url", Value::is_string as fn(&Value) -> bool),
         ("file_id", Value::is_string),
-        ("outcome", Value::is_string),
-        ("outcome_unknown", Value::is_boolean),
+        ("outcome", |field| field.as_str() == Some("unknown")),
+        ("outcome_unknown", |field| field.as_bool() == Some(true)),
     ]
     .into_iter()
     .filter_map(|(key, kept)| {
