@@ -13,7 +13,11 @@ use std::{
 };
 
 use nanocode_agent::GateHolds;
-use nanocode_gatelog::{AtRisk, Codec, MemoryGates, Session, ThinkingRetention};
+use nanocode_durability_core::{StoreError, StoreFuture};
+use nanocode_gatelog::{
+    AtRisk, ChunkKey, ChunkSink, Codec, Encoded, GateError, GateStore, Hash, Head, LiveSink,
+    MemoryGates, Session, ThinkingRetention, Tip,
+};
 use nanocode_gates::{
     Extract, Extracted, GateConfig, GateFactLog, Intended, Policy, SharedGates, Tools, Window,
 };
@@ -205,7 +209,9 @@ fn gate_holds_follow_the_hold_state_machine_across_restarts() {
                                 call: held, card_v, ..
                             }) if *held == cid => {
                                 res.unwrap_or_else(|e| panic!("{at}: re-hold: {e}"));
-                                let Some(Hold::Waiting { card: kept, .. }) = holds.held(&k) else {
+                                let Some(Hold::Waiting { card: kept, .. }) =
+                                    holds.held(&k).await.expect("read")
+                                else {
                                     panic!("{at}: expected the first hold kept waiting");
                                 };
                                 let kept: Value = serde_json::from_str(kept.get()).expect("card");
@@ -356,7 +362,7 @@ fn gate_holds_follow_the_hold_state_machine_across_restarts() {
                     })
                     .map(|(key, _)| key.clone())
                     .collect();
-                let actual: BTreeSet<String> = holds.uncertain_holds().into_iter().collect();
+                let actual: BTreeSet<String> = uncertain(&holds).await.into_iter().collect();
                 assert_eq!(actual, expected, "{at}: uncertain holds");
 
                 for cid in ["c0", "c1", "c2"] {
@@ -384,6 +390,8 @@ fn gate_holds_follow_the_hold_state_machine_across_restarts() {
 
                 let stored: BTreeMap<String, &'static str> = holds
                     .holds()
+                    .await
+                    .expect("read the holds")
                     .into_iter()
                     .map(|(key, hold)| (key, hold.phase()))
                     .collect();
@@ -414,7 +422,7 @@ fn re_holding_a_waiting_call_keeps_it_and_another_call_is_taken() {
         stage(&holds, "k", "c", &json!({ "v": 1 }), &card(2))
             .await
             .expect("re-holding the same waiting call is idempotent");
-        let Some(Hold::Waiting { card: kept, .. }) = holds.held("k") else {
+        let Some(Hold::Waiting { card: kept, .. }) = held(&holds, "k").await else {
             panic!("the first hold still waits");
         };
         assert_eq!(kept.get(), raw(&card(1)).get(), "the first card is kept");
@@ -438,7 +446,10 @@ fn a_denied_hold_settles_and_never_runs() {
             .unwrap();
         assert!(matches!(resumed, Resumption::Answered { .. }));
         assert!(holds.running("c").await.is_none());
-        assert!(matches!(holds.held("k"), Some(Hold::Settled { .. })));
+        assert!(matches!(
+            held(&holds, "k").await,
+            Some(Hold::Settled { .. })
+        ));
     });
 }
 
@@ -465,15 +476,15 @@ fn an_approved_hold_runs_its_answered_input_once_and_never_after_a_restart() {
         assert_eq!(running.input.get(), input.get());
         assert!(holds.claim(&running.key).await);
         assert!(!holds.claim(&running.key).await);
-        assert_eq!(holds.uncertain_holds(), vec!["k".to_owned()]);
+        assert_eq!(uncertain(&holds).await, vec!["k".to_owned()]);
 
         // The process crashes mid-run: the hold stays uncertain and is never runnable again.
         let holds = boot(&store).await;
-        assert_eq!(holds.uncertain_holds(), vec!["k".to_owned()]);
+        assert_eq!(uncertain(&holds).await, vec!["k".to_owned()]);
         assert!(holds.running("c").await.is_none());
         assert!(!holds.claim("k").await);
         holds.release("k").await.unwrap();
-        assert!(holds.uncertain_holds().is_empty());
+        assert!(uncertain(&holds).await.is_empty());
     });
 }
 
@@ -483,10 +494,13 @@ fn waiting_holds_are_not_uncertain() {
         let store = memory();
         let holds = boot(&store).await;
         stage(&holds, "k", "c", &json!({}), &card(1)).await.unwrap();
-        assert!(holds.uncertain_holds().is_empty());
+        assert!(uncertain(&holds).await.is_empty());
         let holds = boot(&store).await;
-        assert!(holds.uncertain_holds().is_empty());
-        assert!(matches!(holds.held("k"), Some(Hold::Waiting { .. })));
+        assert!(uncertain(&holds).await.is_empty());
+        assert!(matches!(
+            held(&holds, "k").await,
+            Some(Hold::Waiting { .. })
+        ));
     });
 }
 
@@ -499,10 +513,16 @@ fn only_a_running_hold_is_released() {
             holds.release("k").await,
             Err(LedgerError::Hold(HoldError::NotRunning { .. }))
         ));
-        assert!(matches!(holds.held("k"), Some(Hold::Waiting { .. })));
+        assert!(matches!(
+            held(&holds, "k").await,
+            Some(Hold::Waiting { .. })
+        ));
         holds.resolve("k", Answer::Approved).await.unwrap();
         holds.release("k").await.unwrap();
-        assert!(matches!(holds.held("k"), Some(Hold::Settled { .. })));
+        assert!(matches!(
+            held(&holds, "k").await,
+            Some(Hold::Settled { .. })
+        ));
         assert!(!holds.claim("k").await, "a released hold is not claimable");
     });
 }
@@ -608,7 +628,7 @@ fn an_answer_never_runs_a_hold_changed_after_it_was_read() {
             Err(LedgerError::Journal(_))
         ));
         assert!(holds.running("c").await.is_none(), "nothing runs");
-        let Some(Hold::Waiting { input, .. }) = holds.held("k") else {
+        let Some(Hold::Waiting { input, .. }) = held(&holds, "k").await else {
             panic!("the hold still waits");
         };
         assert_eq!(
@@ -656,15 +676,19 @@ fn two_live_processes_on_one_sqlite_store_run_an_answer_once() {
                 nanocode_executor::spawn(async move { holds.resolve("k", Answer::Approved).await })
             })
             .collect();
-        let mut runs = 0;
+        let (mut runs, mut answered) = (0, 0);
         for answer in answers {
             match answer.await.expect("task") {
                 Ok(Resumption::Run { .. }) => runs += 1,
-                Err(LedgerError::Journal(_) | LedgerError::Hold(HoldError::Answered { .. })) => {}
+                Err(LedgerError::Hold(HoldError::Answered { .. })) => answered += 1,
                 other => panic!("unexpected resolve outcome: {other:?}"),
             }
         }
-        assert_eq!(runs, 1, "one answer runs");
+        assert_eq!(
+            (runs, answered),
+            (1, 7),
+            "one answer runs; every other one reads it answered"
+        );
         let runnable = usize::from(first.running("c").await.is_some())
             + usize::from(second.running("c").await.is_some());
         assert_eq!(runnable, 1);
@@ -691,8 +715,14 @@ fn a_stale_process_never_overwrites_another_ones_holds() {
             .await
             .expect("the stale process reloads and then writes");
         let reopened = boot(&sqlite(&path).await).await;
-        assert!(matches!(reopened.held("k1"), Some(Hold::Settled { .. })));
-        assert!(matches!(reopened.held("k2"), Some(Hold::Waiting { .. })));
+        assert!(matches!(
+            held(&reopened, "k1").await,
+            Some(Hold::Settled { .. })
+        ));
+        assert!(matches!(
+            held(&reopened, "k2").await,
+            Some(Hold::Waiting { .. })
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
@@ -714,12 +744,430 @@ fn holds_survive_a_restart_on_sqlite() {
             holds.resolve("k", Answer::Approved).await.unwrap();
         }
         let holds = boot(&open().await).await;
-        assert_eq!(holds.uncertain_holds(), vec!["k".to_owned()]);
-        assert!(matches!(holds.held("k2"), Some(Hold::Waiting { .. })));
+        assert_eq!(uncertain(&holds).await, vec!["k".to_owned()]);
+        assert!(matches!(
+            held(&holds, "k2").await,
+            Some(Hold::Waiting { .. })
+        ));
         assert!(matches!(
             holds.resolve("k", Answer::Approved).await,
             Err(LedgerError::Hold(HoldError::Answered { .. }))
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+async fn held(holds: &GateHolds, key: &str) -> Option<Hold> {
+    holds.held(key).await.expect("read the hold")
+}
+
+async fn uncertain(holds: &GateHolds) -> Vec<String> {
+    holds
+        .uncertain_holds()
+        .await
+        .expect("read the uncertain holds")
+}
+
+/// Two live processes on one gates.sqlite (each opened its view before the other wrote).
+async fn two_processes(name: &str) -> (PathBuf, GateHolds, GateHolds) {
+    let dir = sqlite_dir(name);
+    let path = dir.join("gates.sqlite");
+    let a = boot(&sqlite(&path).await).await;
+    let b = boot(&sqlite(&path).await).await;
+    (dir, a, b)
+}
+
+/// Finding 1: a writer that loses its swap to a hold the other writer already answered reports it answered (the
+/// caller settles it as outcome unknown), never as an unsaved journal (the caller would offer it again).
+#[test]
+fn a_lost_swap_on_a_hold_the_other_writer_answered_reports_it_answered() {
+    run(async {
+        let dir = sqlite_dir("lost-answered");
+        let path = dir.join("gates.sqlite");
+        let a = boot(&sqlite(&path).await).await;
+        stage(&a, "k", "c", &json!({ "v": 1 }), &card(1))
+            .await
+            .unwrap();
+        stage(&a, "d", "cd", &json!({ "v": 2 }), &card(1))
+            .await
+            .unwrap();
+        let b = boot(&sqlite(&path).await).await;
+        b.resolve("k", Answer::Approved).await.unwrap();
+        b.resolve("d", Answer::Denied { reason: None })
+            .await
+            .unwrap();
+        assert!(matches!(
+            a.resolve("k", Answer::Approved).await,
+            Err(LedgerError::Hold(HoldError::Answered { .. }))
+        ));
+        assert!(a.running("c").await.is_none(), "the loser never runs it");
+        assert!(matches!(
+            a.resolve("d", Answer::Denied { reason: None }).await,
+            Err(LedgerError::Hold(HoldError::Answered {
+                answered: nanocode_tool_host::hold::Answered::Denied,
+                ..
+            }))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// Finding 2: a writer whose view predates another writer's hold reads that hold and answers it, instead of calling it
+/// unknown (which the Control Plane treats as spent) while it stays waiting and approvable. A re-hold of a call the
+/// other writer answered is refused, not reported held.
+#[test]
+fn a_writer_reads_and_answers_a_hold_the_other_writer_staged() {
+    run(async {
+        let (dir, a, b) = two_processes("other-staged").await;
+        stage(&a, "k", "c", &json!({ "v": 1 }), &card(1))
+            .await
+            .unwrap();
+        assert!(
+            matches!(held(&b, "k").await, Some(Hold::Waiting { .. })),
+            "b reads a's hold"
+        );
+        assert!(matches!(
+            b.resolve("k", Answer::Denied { reason: None }).await,
+            Ok(Resumption::Answered { .. })
+        ));
+
+        stage(&b, "r", "cr", &json!({ "v": 2 }), &card(1))
+            .await
+            .unwrap();
+        held(&a, "r").await;
+        b.resolve("r", Answer::Approved).await.unwrap();
+        assert!(matches!(
+            stage(&a, "r", "cr", &json!({ "v": 2 }), &card(1)).await,
+            Err(LedgerError::Hold(HoldError::Answered { .. }))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// Finding 3: a release whose swap loses to an unrelated write settles anyway, so a call that ran never strands in
+/// Running (read as uncertain forever).
+#[test]
+fn a_release_settles_through_an_unrelated_write() {
+    run(async {
+        let dir = sqlite_dir("release");
+        let path = dir.join("gates.sqlite");
+        let a = boot(&sqlite(&path).await).await;
+        stage(&a, "k", "c", &json!({}), &card(1)).await.unwrap();
+        a.resolve("k", Answer::Approved).await.unwrap();
+        let running = a.running("c").await.expect("runnable");
+        assert!(a.claim(&running.key).await);
+        let b = boot(&sqlite(&path).await).await;
+        stage(&b, "other", "co", &json!({}), &card(1))
+            .await
+            .unwrap();
+        a.release("k").await.expect("the release settles");
+        assert!(matches!(held(&a, "k").await, Some(Hold::Settled { .. })));
+        assert!(uncertain(&a).await.is_empty());
+        assert!(
+            matches!(held(&a, "other").await, Some(Hold::Waiting { .. })),
+            "b's hold is kept"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// Finding 4: a reader racing resolves never sees a hold its writer just resolved, and nobody claimed, as uncertain.
+#[test]
+fn uncertain_holds_never_lists_a_hold_being_resolved() {
+    run(async {
+        let holds = Arc::new(boot(&memory()).await);
+        let keys: Vec<String> = (0..300).map(|i| format!("k{i}")).collect();
+        for key in &keys {
+            stage(&holds, key, key, &json!({}), &card(1)).await.unwrap();
+        }
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                let (holds, done) = (Arc::clone(&holds), Arc::clone(&done));
+                nanocode_executor::spawn(async move {
+                    let mut reads = 0u64;
+                    while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                        let seen = uncertain(&holds).await;
+                        assert!(
+                            seen.is_empty(),
+                            "a live resolved hold read as uncertain: {seen:?}"
+                        );
+                        reads += 1;
+                        nanocode_executor::yield_now().await;
+                    }
+                    reads
+                })
+            })
+            .collect();
+        for key in &keys {
+            holds.resolve(key, Answer::Approved).await.unwrap();
+        }
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        for reader in readers {
+            assert!(reader.await.expect("reader") > 0);
+        }
+    });
+}
+
+/// What the next record swap does after (or instead of) writing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Swap {
+    Writes,
+    FailsUnwritten,
+    WritesThenFails,
+    WritesThenHangs,
+}
+
+/// MemoryGates whose next record swap can fail before writing, fail after writing, or write and never return.
+struct Faulty {
+    inner: MemoryGates,
+    next: std::sync::Mutex<Swap>,
+}
+
+impl Faulty {
+    fn shared() -> Arc<Self> {
+        Arc::new(Self {
+            inner: MemoryGates::new(),
+            next: std::sync::Mutex::new(Swap::Writes),
+        })
+    }
+
+    fn next_swap(&self, swap: Swap) {
+        *self.next.lock().unwrap() = swap;
+    }
+}
+
+impl GateStore for Faulty {
+    fn keeps_records(&self) -> bool {
+        self.inner.keeps_records()
+    }
+    fn put_record<'a>(
+        &'a self,
+        session: &'a Session,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.inner.put_record(session, body)
+    }
+    fn swap_record<'a>(
+        &'a self,
+        session: &'a Session,
+        expected: Option<&'a [u8]>,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            let swap = std::mem::replace(&mut *self.next.lock().unwrap(), Swap::Writes);
+            let failed = || StoreError::Backend("the swap's reply was lost".to_owned());
+            if swap == Swap::FailsUnwritten {
+                return Err(failed());
+            }
+            let wrote = self.inner.swap_record(session, expected, body).await?;
+            match swap {
+                Swap::WritesThenFails => Err(failed()),
+                Swap::WritesThenHangs => std::future::pending().await,
+                _ => Ok(wrote),
+            }
+        })
+    }
+    fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
+        self.inner.records()
+    }
+    fn next_epoch(&self, current: u64) -> Option<u64> {
+        self.inner.next_epoch(current)
+    }
+    fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
+        self.inner.claim(session)
+    }
+    fn tip<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
+        self.inner.tip(session)
+    }
+    fn append<'a>(
+        &'a self,
+        session: &'a Session,
+        head: Head,
+        gate: &'a Encoded,
+    ) -> StoreFuture<'a, Result<Head, GateError>> {
+        self.inner.append(session, head, gate)
+    }
+    fn live<'a>(
+        &'a self,
+        session: &'a Session,
+        sink: &'a mut dyn LiveSink,
+    ) -> StoreFuture<'a, Result<Head, StoreError>> {
+        self.inner.live(session, sink)
+    }
+    fn chunks<'a>(
+        &'a self,
+        session: &'a Session,
+        keys: &'a [ChunkKey],
+        sink: &'a mut dyn ChunkSink,
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.inner.chunks(session, keys, sink)
+    }
+    fn template<'a>(
+        &'a self,
+        digest: &'a Hash,
+    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        self.inner.template(digest)
+    }
+    fn put_template<'a>(
+        &'a self,
+        digest: &'a Hash,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.inner.put_template(digest, body)
+    }
+}
+
+/// Findings 5 and 6b: a resolve whose swap landed but whose reply was lost is refused as answered (its caller settles
+/// it as outcome unknown, never "still held"), reads as uncertain, and never runs. A swap that failed before writing
+/// leaves the hold waiting.
+#[test]
+fn a_resolve_whose_reply_was_lost_after_it_landed_reads_answered_and_never_runs() {
+    run(async {
+        let faulty = Faulty::shared();
+        let store: SharedGates = faulty.clone();
+        let holds = boot(&store).await;
+        for key in ["lost", "unwritten"] {
+            stage(&holds, key, key, &json!({ "v": key }), &card(1))
+                .await
+                .unwrap();
+        }
+        faulty.next_swap(Swap::FailsUnwritten);
+        assert!(matches!(
+            holds.resolve("unwritten", Answer::Approved).await,
+            Err(LedgerError::Journal(_))
+        ));
+        assert!(matches!(
+            held(&holds, "unwritten").await,
+            Some(Hold::Waiting { .. })
+        ));
+
+        faulty.next_swap(Swap::WritesThenFails);
+        assert!(matches!(
+            holds.resolve("lost", Answer::Approved).await,
+            Err(LedgerError::Hold(HoldError::Answered { .. }))
+        ));
+        assert_eq!(uncertain(&holds).await, vec!["lost".to_owned()]);
+        assert!(holds.running("lost").await.is_none(), "it never runs");
+        assert!(matches!(
+            holds.resolve("unwritten", Answer::Approved).await,
+            Ok(Resumption::Run { .. })
+        ));
+    });
+}
+
+/// Findings 5 and 6b: a resolve dropped after its swap landed (a client disconnect) leaves memory behind the record.
+/// Every reader reads the record again: the hold is running, uncertain, never runnable, and the next answer is refused
+/// as answered.
+#[test]
+fn a_resolve_dropped_after_it_landed_reads_answered_and_never_runs() {
+    run(async {
+        let faulty = Faulty::shared();
+        let store: SharedGates = faulty.clone();
+        let holds = boot(&store).await;
+        stage(&holds, "k", "c", &json!({}), &card(1)).await.unwrap();
+        faulty.next_swap(Swap::WritesThenHangs);
+        let dropped = nanocode_executor::timeout(
+            std::time::Duration::from_millis(200),
+            holds.resolve("k", Answer::Approved),
+        )
+        .await;
+        assert!(
+            dropped.is_err(),
+            "the resolve was dropped after its swap landed"
+        );
+        assert!(matches!(
+            held(&holds, "k").await,
+            Some(Hold::Running { .. })
+        ));
+        assert_eq!(uncertain(&holds).await, vec!["k".to_owned()]);
+        assert!(holds.running("c").await.is_none(), "it never runs");
+        assert!(matches!(
+            holds.resolve("k", Answer::Approved).await,
+            Err(LedgerError::Hold(HoldError::Answered { .. }))
+        ));
+    });
+}
+
+/// Finding 6a: a record corrupted under a live ledger fails every write and read closed and is never overwritten.
+#[test]
+fn a_record_corrupted_under_a_live_ledger_fails_closed_without_overwriting() {
+    run(async {
+        let store = memory();
+        let holds = boot(&store).await;
+        stage(&holds, "ran", "c1", &json!({}), &card(1))
+            .await
+            .unwrap();
+        holds.resolve("ran", Answer::Approved).await.unwrap();
+        assert!(holds.claim("ran").await);
+        stage(&holds, "waits", "c2", &json!({}), &card(1))
+            .await
+            .unwrap();
+        let session = Session::new(format!("nanocode-holds:{OWNER}"));
+        store.put_record(&session, b"{not-json").await.unwrap();
+
+        assert!(matches!(
+            stage(&holds, "new", "c3", &json!({}), &card(1)).await,
+            Err(LedgerError::Journal(_))
+        ));
+        assert!(matches!(
+            holds.resolve("waits", Answer::Approved).await,
+            Err(LedgerError::Journal(_))
+        ));
+        assert!(matches!(
+            holds.release("ran").await,
+            Err(LedgerError::Journal(_))
+        ));
+        assert!(holds.running("c2").await.is_none());
+        assert!(holds.held("new").await.is_err());
+        assert!(holds.uncertain_holds().await.is_err());
+        let records = store.records().await.unwrap();
+        assert_eq!(
+            records[0].1, b"{not-json",
+            "the corrupt record is never overwritten"
+        );
+    });
+}
+
+/// Row 356: whatever brings a changed record into memory between a caller's read of a hold and its answer (here a
+/// read of another key), the answer checked against what the caller read never runs the changed hold.
+#[test]
+fn an_answer_checked_against_its_read_never_runs_a_hold_changed_since() {
+    run(async {
+        let store = memory();
+        let holds = boot(&store).await;
+        stage(&holds, "k", "c", &json!({ "v": "held" }), &card(1))
+            .await
+            .unwrap();
+        let read = held(&holds, "k").await.expect("the caller reads the hold");
+        let Hold::Waiting { input: read, .. } = read else {
+            panic!("waiting");
+        };
+        let mut tampered: Value =
+            serde_json::from_slice(&store.records().await.unwrap()[0].1).unwrap();
+        tampered["holds"]["k"]["waiting"]["input"] = json!({ "v": "tampered" });
+        store
+            .put_record(
+                &Session::new(format!("nanocode-holds:{OWNER}")),
+                &serde_json::to_vec(&tampered).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            held(&holds, "elsewhere").await.is_none(),
+            "a miss reads the record again"
+        );
+
+        let unchanged =
+            |hold: &Hold| matches!(hold, Hold::Waiting { input, .. } if input.get() == read.get());
+        assert!(matches!(
+            holds.resolve_if("k", Answer::Approved, unchanged).await,
+            Err(LedgerError::Journal(_))
+        ));
+        assert!(holds.running("c").await.is_none(), "nothing runs");
+        assert!(
+            matches!(held(&holds, "k").await, Some(Hold::Waiting { .. })),
+            "the hold still waits"
+        );
     });
 }

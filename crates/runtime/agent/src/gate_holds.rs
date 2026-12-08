@@ -3,13 +3,13 @@ use std::sync::Arc;
 
 use nanocode_gatelog::Session;
 use nanocode_gates::{GateFactLog, GatesError, SharedGates};
-use nanocode_sync::{Atom, Semaphore};
+use nanocode_sync::{Atom, Semaphore, SemaphorePermit};
 use nanocode_tool_host::{
     effects::{Carried, RemoteBarrier},
     embedded::HostFuture,
     hold::{HoldCall, HoldLedger, LedgerError, Running},
 };
-use nanocode_turnlog::{Answer, EffectClass, Effects, HeldCall, Hold, HoldError, Resumption};
+use nanocode_turnlog::{Answer, EffectClass, Effects, HeldCall, Hold, Resumption};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -40,6 +40,9 @@ fn journal(error: impl std::fmt::Display) -> LedgerError {
     LedgerError::Journal(error.to_string())
 }
 
+/// Lost swaps a release retries before it gives up.
+const RELEASE_RETRIES: usize = 8;
+
 /// GateHolds keeps each hold as a `nanocode_turnlog::Hold` in a gate-store
 /// record, fenced by the GateFactLog's owner claim, and moves it only through
 /// `Hold::{hold, resolve, release}`. Implements HoldLedger and RemoteBarrier.
@@ -48,10 +51,10 @@ fn journal(error: impl std::fmt::Display) -> LedgerError {
 /// published, so two answers to one hold never both run. Each save swaps the
 /// record only if it still holds the bytes this instance last loaded or saved,
 /// so a second instance on the same store (whose claim a sole-writer store
-/// does not fence) cannot overwrite it. A lost swap reloads the record at once
-/// and refuses the write, so a caller reads the changed hold before it can
-/// answer it again. A failed or dropped save, which may have landed, marks the
-/// state stale, and the next write reloads the record first.
+/// does not fence) cannot overwrite it. A write whose swap is lost, or whose
+/// save fails and so may have landed, reads the record again and decides again
+/// before it answers. A dropped save marks the state stale, and the next read
+/// or write reads the record again first.
 ///
 /// `resolved` holds the keys this instance resolved to `Resumption::Run` and
 /// nobody has claimed yet. A new instance starts with none, so every
@@ -75,6 +78,7 @@ pub struct GateHolds {
     resolved: Atom<BTreeSet<String>>,
     effects: Arc<Atom<Effects>>,
     writer: Semaphore,
+    /// True while a save is in flight, and after one that may have landed unseen.
     stale: Atom<bool>,
 }
 
@@ -111,6 +115,13 @@ impl GateHolds {
         self
     }
 
+    async fn write_turn(&self) -> Result<SemaphorePermit<'_>, StoreError> {
+        self.writer
+            .acquire_within(std::future::pending::<()>())
+            .await
+            .map_err(|error| StoreError::Backend(error.to_string()))
+    }
+
     /// Swaps the record to `state`; false when it no longer holds what this
     /// instance last loaded or saved.
     async fn persist(&self, state: &HoldState) -> Result<bool, StoreError> {
@@ -128,6 +139,8 @@ impl GateHolds {
         Ok(swapped)
     }
 
+    /// Reads the record again. Only the holder of the write turn reloads, so a
+    /// reload never lands between a write's read of the state and its save.
     async fn reload(&self) -> Result<(), StoreError> {
         let (state, saved) = load(&self.store, &self.hold_session).await?;
         self.state.set(state);
@@ -136,10 +149,21 @@ impl GateHolds {
         Ok(())
     }
 
+    /// The saved state, read again first if a save may have landed unseen.
+    async fn current(&self) -> Result<Arc<HoldState>, StoreError> {
+        if *self.stale.get() {
+            let _writer = self.write_turn().await?;
+            if *self.stale.get() {
+                self.reload().await?;
+            }
+        }
+        Ok(self.state.get())
+    }
+
     /// Bytes written by the last persist.
     pub fn last_persist_bytes(&self) -> usize {
-        self.state
-            .read(|s| serde_json::to_vec(s).map(|b| b.len()).unwrap_or(0))
+        self.saved
+            .read(|saved| saved.as_deref().map_or(0, <[u8]>::len))
     }
 
     pub fn declare(&self, tool: impl Into<String>, class: EffectClass) {
@@ -152,84 +176,156 @@ impl GateHolds {
         self.effects.read(|effects| effects.of(tool))
     }
 
-    /// The hold saved under `key`.
-    pub fn held(&self, key: &str) -> Option<Hold> {
-        self.state.read(|state| state.holds.get(key).cloned())
+    /// The hold saved under `key`. A key this instance does not hold is read
+    /// again from the store, since another instance may have staged it.
+    pub async fn held(&self, key: &str) -> Result<Option<Hold>, StoreError> {
+        if let Some(hold) = self.current().await?.holds.get(key) {
+            return Ok(Some(hold.clone()));
+        }
+        let _writer = self.write_turn().await?;
+        self.reload().await?;
+        Ok(self.state.read(|state| state.holds.get(key).cloned()))
     }
 
     /// Every saved hold, by key.
-    pub fn holds(&self) -> Vec<(String, Hold)> {
-        self.state.read(|state| {
-            state
-                .holds
-                .iter()
-                .map(|(key, hold)| (key.clone(), hold.clone()))
-                .collect()
-        })
+    pub async fn holds(&self) -> Result<Vec<(String, Hold)>, StoreError> {
+        Ok(self
+            .current()
+            .await?
+            .holds
+            .iter()
+            .map(|(key, hold)| (key.clone(), hold.clone()))
+            .collect())
     }
 
     /// Holds answered to run that no live caller of this instance may still
     /// run: claimed, or loaded from before a restart. Their outcome is unknown.
-    pub fn uncertain_holds(&self) -> Vec<String> {
+    pub async fn uncertain_holds(&self) -> Result<Vec<String>, StoreError> {
+        // The state before `resolved`: resolve adds its key before it publishes
+        // the running hold, so a running hold read here whose key is then not
+        // resolved was claimed or loaded, never one still being resolved.
+        let state = self.current().await?;
         let resolved = self.resolved.get();
-        self.state.read(|state| {
-            state
-                .holds
-                .iter()
-                .filter(|(key, hold)| {
-                    matches!(hold, Hold::Running { .. }) && !resolved.contains(key.as_str())
-                })
-                .map(|(key, _)| key.clone())
-                .collect()
-        })
+        Ok(state
+            .holds
+            .iter()
+            .filter(|(key, hold)| {
+                matches!(hold, Hold::Running { .. }) && !resolved.contains(key.as_str())
+            })
+            .map(|(key, _)| key.clone())
+            .collect())
+    }
+
+    /// Resolves the hold under `key` only while `read` accepts it as waiting,
+    /// checked in the write that saves the answer, so an answer never runs a
+    /// hold that changed after its caller read and checked it.
+    pub async fn resolve_if(
+        &self,
+        key: &str,
+        answer: Answer,
+        read: impl Fn(&Hold) -> bool,
+    ) -> Result<Resumption, LedgerError> {
+        // The key is resolved before the running hold is published, so no
+        // reader sees that hold as uncertain while its caller may still run it.
+        self.journal(
+            key,
+            false,
+            |existing| {
+                if let Some(waiting @ Hold::Waiting { .. }) = existing
+                    && !read(waiting)
+                {
+                    return Err(journal(format!(
+                        "hold `{key}` changed after it was read; read it again"
+                    )));
+                }
+                Hold::resolve(existing, key, answer.clone())
+                    .map(|(hold, resumed)| (Some(hold), resumed))
+                    .map_err(LedgerError::Hold)
+            },
+            |resumed| {
+                if matches!(resumed, Resumption::Run { .. }) {
+                    self.resolved.update(|resolved| {
+                        resolved.insert(key.to_owned());
+                    });
+                }
+            },
+        )
+        .await
     }
 
     /// Saves the hold `next` decides for `key`, runs `saved`, then publishes
     /// the hold. `next` returning no hold writes nothing.
+    ///
+    /// A decision that writes nothing (a refusal or a no-op) is made again on
+    /// the record read fresh, since another instance may have changed the key.
+    /// A write whose swap is lost, or whose save failed and may have landed,
+    /// reads the record and decides again: a refusal (the hold was answered,
+    /// taken or settled meanwhile) is returned as is. A write still to make is
+    /// retried when `retry` (a release: nothing but a release moves a running
+    /// hold) and otherwise refused as unsaved, so its caller reads the hold
+    /// again before it answers it.
     async fn journal<T>(
         &self,
         key: &str,
-        next: impl FnOnce(Option<&Hold>) -> Result<(Option<Hold>, T), HoldError>,
+        retry: bool,
+        next: impl Fn(Option<&Hold>) -> Result<(Option<Hold>, T), LedgerError>,
         saved: impl FnOnce(&T),
     ) -> Result<T, LedgerError> {
-        let _writer = self
-            .writer
-            .acquire_within(std::future::pending::<()>())
-            .await
-            .map_err(journal)?;
+        let _writer = self.write_turn().await.map_err(journal)?;
         self.facts
             .verify_fence()
             .await
             .map_err(|e| journal(stored(e)))?;
-        if *self.stale.get() {
+        let mut fresh = *self.stale.get();
+        if fresh {
             self.reload().await.map_err(journal)?;
         }
-        let current = self.state.get();
-        let existing = current.holds.get(key);
-        let (hold, decided) = next(existing).map_err(LedgerError::Hold)?;
-        let Some(hold) = hold else {
-            return Ok(decided);
-        };
-        if !hold.follows(existing) {
-            return Err(journal(format!(
-                "hold `{key}` rejected invalid transition to phase `{}`",
-                hold.phase()
-            )));
-        }
-        let mut state = HoldState::clone(&current);
-        state.version += 1;
-        state.holds.insert(key.to_owned(), hold);
-        self.stale.set(true);
-        if !self.persist(&state).await.map_err(journal)? {
+        let mut unsaved: Option<String> = None;
+        let mut lost = 0;
+        loop {
+            let current = self.state.get();
+            let existing = current.holds.get(key);
+            let (hold, decided) = match next(existing) {
+                Ok((Some(hold), decided)) => (hold, decided),
+                Ok((None, decided)) if fresh => return Ok(decided),
+                Err(error) if fresh => return Err(error),
+                _ => {
+                    self.reload().await.map_err(journal)?;
+                    fresh = true;
+                    continue;
+                }
+            };
+            if let Some(why) = unsaved.take()
+                && (!retry || lost > RELEASE_RETRIES)
+            {
+                return Err(journal(why));
+            }
+            if !hold.follows(existing) {
+                return Err(journal(format!(
+                    "hold `{key}` rejected invalid transition to phase `{}`",
+                    hold.phase()
+                )));
+            }
+            let mut state = HoldState::clone(&current);
+            state.version += 1;
+            state.holds.insert(key.to_owned(), hold);
+            self.stale.set(true);
+            unsaved = Some(match self.persist(&state).await {
+                Ok(true) => {
+                    saved(&decided);
+                    self.state.set(state);
+                    self.stale.set(false);
+                    return Ok(decided);
+                }
+                Ok(false) => {
+                    format!("the hold record changed under this writer; read hold `{key}` again")
+                }
+                Err(error) => error.to_string(),
+            });
             self.reload().await.map_err(journal)?;
-            return Err(journal(format!(
-                "the hold record changed under this writer; read hold `{key}` again"
-            )));
+            fresh = true;
+            lost += 1;
         }
-        saved(&decided);
-        self.state.set(state);
-        self.stale.set(false);
-        Ok(decided)
     }
 }
 
@@ -269,7 +365,12 @@ impl HoldLedger for GateHolds {
             };
             self.journal(
                 key,
-                |existing| Hold::hold(existing, key, &held).map(|hold| (hold, ())),
+                false,
+                |existing| {
+                    Hold::hold(existing, key, &held)
+                        .map(|hold| (hold, ()))
+                        .map_err(LedgerError::Hold)
+                },
                 |()| {},
             )
             .await
@@ -281,33 +382,16 @@ impl HoldLedger for GateHolds {
         key: &'a str,
         answer: Answer,
     ) -> HostFuture<'a, Result<Resumption, LedgerError>> {
-        Box::pin(async move {
-            // The key is resolved before the running hold is published, so no
-            // reader sees that hold as uncertain while its caller may still run it.
-            self.journal(
-                key,
-                |existing| {
-                    Hold::resolve(existing, key, answer)
-                        .map(|(hold, resumed)| (Some(hold), resumed))
-                },
-                |resumed| {
-                    if matches!(resumed, Resumption::Run { .. }) {
-                        self.resolved.update(|resolved| {
-                            resolved.insert(key.to_owned());
-                        });
-                    }
-                },
-            )
-            .await
-        })
+        Box::pin(self.resolve_if(key, answer, |_| true))
     }
 
     /// The one resolved, unclaimed hold answered for `call_id`. Two such holds
-    /// are ambiguous, so neither runs.
+    /// are ambiguous, so neither runs, and a state that cannot be read runs none.
     fn running<'a>(&'a self, call_id: &'a str) -> HostFuture<'a, Option<Running>> {
-        let resolved = self.resolved.get();
-        let state = self.state.get();
         Box::pin(async move {
+            // The state before `resolved`, as in `uncertain_holds`.
+            let state = self.current().await.ok()?;
+            let resolved = self.resolved.get();
             let mut runnable = state.holds.iter().filter_map(|(key, hold)| match hold {
                 Hold::Running {
                     call_id: held,
@@ -332,12 +416,19 @@ impl HoldLedger for GateHolds {
         Box::pin(async move {
             self.journal(
                 key,
-                |existing| Hold::release(existing, key).map(|hold| (Some(hold), ())),
-                |()| {
-                    self.resolved.update(|resolved| resolved.remove(key));
+                true,
+                |existing| {
+                    Hold::release(existing, key)
+                        .map(|hold| (Some(hold), ()))
+                        .map_err(LedgerError::Hold)
                 },
+                |()| {},
             )
-            .await
+            .await?;
+            // Only once the settled hold is published, so no reader sees it
+            // running and unresolved before then.
+            self.resolved.update(|resolved| resolved.remove(key));
+            Ok(())
         })
     }
 }
