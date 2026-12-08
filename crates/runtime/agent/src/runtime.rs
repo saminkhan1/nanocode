@@ -1133,6 +1133,10 @@ fn persistent_recipe(
                         if spec.options.provider.is_none() {
                             spec.options.provider.clone_from(&record.provider);
                         }
+                        if spec.settings.instructions.is_none() {
+                            spec.settings.instructions =
+                                record.instructions.as_deref().map(Arc::from);
+                        }
                         spec.durable_state = Some(
                             store
                                 .prepare_resume(checkpoint.session_id())
