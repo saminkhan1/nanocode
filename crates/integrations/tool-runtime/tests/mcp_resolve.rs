@@ -90,8 +90,8 @@ fn resolve_waits_for_discovery_and_answers_only_for_its_own_servers() {
     }
 }
 
-/// A call the server received and never answered (it died mid-call) may have run, so its error carries the
-/// `outcome_unknown` marker; a tool's own failure answered by the server does not.
+/// A call the server received and never answered (it died mid-call, or the call timed out) may have run, so its error
+/// carries the `outcome_unknown` marker; a call never sent (the server is gone) and a tool's own failure do not.
 #[test]
 fn a_call_lost_after_sending_is_marked_outcome_unknown() {
     run(async {
@@ -100,37 +100,51 @@ fn a_call_lost_after_sending_is_marked_outcome_unknown() {
             ":",
             "printf '%s\\n' \"$call\" > \"$0.call\"; exit 0",
         );
+        let silent = server("silent", ":", "sleep 30");
         let failed = server(
             "failed",
             ":",
             r#"echo '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"no"}],"isError":true}}'"#,
         );
+        async fn call(mcp: &Mcp) -> Option<nanocode_tools::ToolOutput> {
+            let context = ToolContext::new("test", "session", "call-1", &[], usize::MAX);
+            mcp.execute("mcp__fake__echo", json!({}), context).await
+        }
         let mut outputs = Vec::new();
-        for script in [&lost, &failed] {
-            let mcp = Mcp::builder()
-                .server("fake", McpServer::stdio(script.display().to_string()))
-                .build()
-                .unwrap();
+        for (script, timeout) in [
+            (&lost, None),
+            (&silent, Some(Duration::from_millis(300))),
+            (&failed, None),
+        ] {
+            let config = McpServer::stdio(script.display().to_string());
+            let config = match timeout {
+                Some(timeout) => config.tool_timeout(timeout),
+                None => config,
+            };
+            let mcp = Mcp::builder().server("fake", config).build().unwrap();
             mcp.start();
             assert!(mcp.resolve("mcp__fake__echo").await);
-            let context = ToolContext::new("test", "session", "call-1", &[], usize::MAX);
-            outputs.push(
-                mcp.execute("mcp__fake__echo", json!({}), context)
-                    .await
-                    .unwrap(),
-            );
+            outputs.push(call(&mcp).await.unwrap());
+            if script == &lost {
+                // The server exited with the first call, so this one is never sent.
+                outputs.push(call(&mcp).await.unwrap());
+            }
         }
         assert!(
             lost.with_extension("call").exists(),
             "the server received the call"
         );
-        assert!(!outputs[0].success && !outputs[1].success);
+        let marked: Vec<_> = outputs
+            .iter()
+            .map(|output| {
+                assert!(!output.success, "{:?}", output.structured_result());
+                output.structured_result()["outcome_unknown"] == true
+            })
+            .collect();
         assert_eq!(
-            outputs[0].structured_result()["outcome_unknown"],
-            true,
-            "{:?}",
-            outputs[0].structured_result()
+            marked,
+            [true, false, true, false],
+            "lost, then unsent; timed out; answered with a failure"
         );
-        assert_ne!(outputs[1].structured_result()["outcome_unknown"], true);
     });
 }

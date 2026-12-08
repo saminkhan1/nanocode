@@ -34,20 +34,27 @@ pub fn utf8_prefix(text: &str, bytes: usize) -> &str {
     &text[..text.floor_char_boundary(bytes)]
 }
 
+/// What an oversized structured result keeps: its image reference, and the `outcome_unknown` marker of a call that
+/// may have run, so no reader takes a truncated unknown outcome for a failure.
 #[must_use]
 pub fn image_reference(value: &Value) -> Value {
     let Value::Object(object) = value else {
         return Value::Null;
     };
-    let reference: Map<String, Value> = ["image_url", "file_id"]
-        .into_iter()
-        .filter_map(|key| {
-            object
-                .get(key)
-                .filter(|field| field.is_string())
-                .map(|field| (key.to_owned(), field.clone()))
-        })
-        .collect();
+    let reference: Map<String, Value> = [
+        ("image_url", Value::is_string as fn(&Value) -> bool),
+        ("file_id", Value::is_string),
+        ("outcome", Value::is_string),
+        ("outcome_unknown", Value::is_boolean),
+    ]
+    .into_iter()
+    .filter_map(|(key, kept)| {
+        object
+            .get(key)
+            .filter(|field| kept(field))
+            .map(|field| (key.to_owned(), field.clone()))
+    })
+    .collect();
     if reference.is_empty() {
         Value::Null
     } else {

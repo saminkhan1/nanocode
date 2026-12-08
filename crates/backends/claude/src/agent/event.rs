@@ -403,6 +403,50 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A failed call that may have run carries `outcome_unknown`; an error too big for the event preview keeps it.
+    #[test]
+    fn an_oversized_unknown_outcome_keeps_its_marker() {
+        let marker = json!({"outcome": "unknown", "outcome_unknown": true});
+        let error = "x".repeat(preview::RESULT_BYTES + 1);
+        let call = json!({"output": error, "structured_result": marker, "success": false});
+        let nested = serde_json::to_value(NestedToolResult::new(
+            "c1",
+            "mcp__fake__echo",
+            &call,
+            &Value::Null,
+        ))
+        .unwrap();
+        let content = ToolResultContent::Text(error.clone());
+        let large = json!({"outcome": "unknown", "outcome_unknown": true, "detail": error});
+        let call = Call {
+            call_id: "c2",
+            tool: "mcp__fake__echo",
+            status: "failed",
+            duration_ns: 0,
+        };
+        let top = serde_json::to_value(ToolResult::new(
+            call,
+            &content,
+            None,
+            false,
+            Some(&large),
+            None,
+        ))
+        .unwrap();
+
+        assert_eq!(
+            (&nested["truncated"], &nested["structured_result"]),
+            (&json!(true), &marker)
+        );
+        assert_eq!(
+            (
+                &top["structured_result_truncated"],
+                &top["structured_result"]
+            ),
+            (&json!(true), &marker)
+        );
+    }
+
     #[test]
     fn sanitize_event_blocks_redacts_large_base64_images_without_mutating_small_blocks() {
         let payload = "A".repeat(200_000);
