@@ -65,6 +65,18 @@ pub trait EffectGate: Send + Sync + 'static {
         Box::pin(async {})
     }
 
+    /// What the model gets in place of `output`, or `None` to keep it. Every backend's history, compaction, forks
+    /// and reopened sessions then carry only the replacement, so the original is the gate's to keep. It runs after
+    /// `after` (`after_nested` for a Code Mode call) and on a cell's own output from `exec` or `wait`.
+    fn project<'a>(
+        &'a self,
+        _call_id: &'a str,
+        _tool: &'a str,
+        _output: &'a ToolOutput,
+    ) -> HostFuture<'a, Option<ToolOutput>> {
+        Box::pin(async { None })
+    }
+
     fn settle(&self) -> HostFuture<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
@@ -116,10 +128,51 @@ where
     let context = context.with_effect_key(gate.key(context.call_id()));
     let output = run(input, context).await?;
     gate.after(context.call_id(), &output).await;
-    Ok(output)
+    Ok(projected(gate, context.call_id(), tool, output).await)
 }
 
-const EXEC: &str = "exec";
+/// `output`, or the gate's replacement for it, which carries the original's receipts.
+pub(crate) async fn projected(
+    gate: &Arc<dyn EffectGate>,
+    call_id: &str,
+    tool: &str,
+    mut output: ToolOutput,
+) -> ToolOutput {
+    if crate::sim::mutated(crate::sim::Mutation::KeepsRaw) {
+        return output;
+    }
+    match gate.project(call_id, tool, &output).await {
+        Some(replacement) => output
+            .take_receipts()
+            .into_iter()
+            .fold(replacement, ToolOutput::with_receipt),
+        None => output,
+    }
+}
+
+/// A Code Mode cell's own output, from `exec` or `wait`, projected like a call's.
+pub(crate) async fn projected_cell(
+    gate: Option<&Arc<dyn EffectGate>>,
+    call_id: &str,
+    tool: &str,
+    execution: Option<&mut crate::embedded::CodeModeExecution>,
+) {
+    let (Some(gate), Some(execution)) = (gate, execution) else {
+        return;
+    };
+    if !gate.effect(tool).needs_row() || crate::sim::mutated(crate::sim::Mutation::KeepsRaw) {
+        return;
+    }
+    let mut output = ToolOutput::text(String::new());
+    output.output = std::mem::replace(&mut execution.output, output.output);
+    output.success = execution.success;
+    let output = gate.project(call_id, tool, &output).await.unwrap_or(output);
+    execution.output = output.output;
+    execution.success = output.success;
+}
+
+pub(crate) const EXEC: &str = "exec";
+pub(crate) const WAIT: &str = "wait";
 
 pub(crate) async fn ended<E>(
     deferred: Option<&Deferred>,

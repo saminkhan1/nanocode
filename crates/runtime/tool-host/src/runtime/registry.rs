@@ -307,13 +307,16 @@ impl ToolRegistry {
     ) -> ToolOutput {
         let call_id = context.call_id();
         let output = self.dispatch_nested(name, input, context).await;
-        if let Some(gate) = &self.effect_gate
-            && gate.effect(name).needs_row()
-            && !crate::sim::mutated(crate::sim::Mutation::NestedSkipsAfter)
-        {
-            gate.after_nested(call_id, &output).await;
+        match &self.effect_gate {
+            Some(gate)
+                if gate.effect(name).needs_row()
+                    && !crate::sim::mutated(crate::sim::Mutation::NestedSkipsAfter) =>
+            {
+                gate.after_nested(call_id, &output).await;
+                crate::effects::projected(gate, call_id, name, output).await
+            }
+            _ => output,
         }
-        output
     }
 
     async fn dispatch_nested(

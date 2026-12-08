@@ -3,7 +3,7 @@ use crate::embedded::{CodeModeHost, CodeModeHostError};
 use nanocode_code_mode::remote::{CodeModeExecutors, HandRoute, Placement};
 use nanocode_sync::Atom;
 
-use crate::effects::{Deferred, ended};
+use crate::effects::{Deferred, EXEC, WAIT, ended, projected_cell};
 
 pub struct ToolRuntime {
     inner: Runtime,
@@ -264,11 +264,13 @@ impl ToolRuntime {
             let deferred = self.deferred(context, source);
             let hook = deferred.as_ref().map(Deferred::hook);
             let context = context.with_cell_gate(hook.as_ref());
-            let execution = match &self.inner {
+            let mut execution = match &self.inner {
                 Runtime::Native(runtime) => runtime.execute_code(source, context).await,
                 Runtime::Host(runtime) => runtime.execute_code(source, context).await,
             };
             ended(deferred.as_deref(), &execution).await;
+            let gate = self.effect_gate.as_ref();
+            projected_cell(gate, context.call_id(), EXEC, execution.as_mut().ok()).await;
             execution
         })
     }
@@ -288,7 +290,7 @@ impl ToolRuntime {
             let deferred = self.deferred(context, source);
             let hook = deferred.as_ref().map(Deferred::hook);
             let context = context.with_cell_gate(hook.as_ref());
-            let execution = match &self.inner {
+            let mut execution = match &self.inner {
                 Runtime::Native(runtime) => {
                     runtime
                         .execute_code_with_updates(source, context, observer)
@@ -301,6 +303,8 @@ impl ToolRuntime {
                 }
             };
             ended(deferred.as_deref(), &execution).await;
+            let gate = self.effect_gate.as_ref();
+            projected_cell(gate, context.call_id(), EXEC, execution.as_mut().ok()).await;
             execution
         })
     }
@@ -317,12 +321,15 @@ impl ToolRuntime {
         Box::pin(async move {
             self.barrier().await?;
             let deferred = self.deferred(context.as_context(), source);
+            let call_id = context.as_context().call_id().to_owned();
             let context = context.with_cell_gate(deferred.as_ref().map(Deferred::hook));
-            let execution = match &self.inner {
+            let mut execution = match &self.inner {
                 Runtime::Native(runtime) => runtime.execute_code_owned(source, context).await,
                 Runtime::Host(runtime) => runtime.execute_code_owned(source, context).await,
             };
             ended(deferred.as_deref(), &execution).await;
+            let gate = self.effect_gate.as_ref();
+            projected_cell(gate, &call_id, EXEC, execution.as_mut().ok()).await;
             execution
         })
     }
@@ -340,8 +347,9 @@ impl ToolRuntime {
         Box::pin(async move {
             self.barrier().await?;
             let deferred = self.deferred(context.as_context(), source);
+            let call_id = context.as_context().call_id().to_owned();
             let context = context.with_cell_gate(deferred.as_ref().map(Deferred::hook));
-            let execution = match &self.inner {
+            let mut execution = match &self.inner {
                 Runtime::Native(runtime) => {
                     runtime
                         .execute_code_owned_with_updates(source, context, observer)
@@ -354,6 +362,8 @@ impl ToolRuntime {
                 }
             };
             ended(deferred.as_deref(), &execution).await;
+            let gate = self.effect_gate.as_ref();
+            projected_cell(gate, &call_id, EXEC, execution.as_mut().ok()).await;
             execution
         })
     }
@@ -369,10 +379,13 @@ impl ToolRuntime {
         let context = self.stamp(context);
         Box::pin(async move {
             self.barrier().await?;
-            match &self.inner {
+            let mut execution = match &self.inner {
                 Runtime::Native(runtime) => runtime.wait_for_code(input, context).await,
                 Runtime::Host(runtime) => runtime.wait_for_code(input, context).await,
-            }
+            };
+            let gate = self.effect_gate.as_ref();
+            projected_cell(gate, context.call_id(), WAIT, execution.as_mut().ok()).await;
+            execution
         })
     }
 
@@ -388,7 +401,7 @@ impl ToolRuntime {
         let context = self.stamp(context);
         Box::pin(async move {
             self.barrier().await?;
-            match &self.inner {
+            let mut execution = match &self.inner {
                 Runtime::Native(runtime) => {
                     runtime
                         .wait_for_code_with_updates(input, context, observer)
@@ -399,7 +412,10 @@ impl ToolRuntime {
                         .wait_for_code_with_updates(input, context, observer)
                         .await
                 }
-            }
+            };
+            let gate = self.effect_gate.as_ref();
+            projected_cell(gate, context.call_id(), WAIT, execution.as_mut().ok()).await;
+            execution
         })
     }
 
@@ -412,10 +428,19 @@ impl ToolRuntime {
     > {
         let context = self.stamp(context);
         Box::pin(async move {
-            match &self.inner {
+            let mut execution = match &self.inner {
                 Runtime::Native(runtime) => runtime.recover_code(context).await,
                 Runtime::Host(runtime) => runtime.recover_code(context).await,
-            }
+            };
+            let recovered = execution.as_mut().ok().and_then(Option::as_mut);
+            projected_cell(
+                self.effect_gate.as_ref(),
+                context.call_id(),
+                EXEC,
+                recovered,
+            )
+            .await;
+            execution
         })
     }
 
