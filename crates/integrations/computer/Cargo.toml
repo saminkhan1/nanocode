@@ -42,6 +42,9 @@ redundant_clone = "warn"
 large_enum_variant = "allow"
 result_large_err = "allow"
 
+[[test]]
+name = "driver_install"
+
 [lib]
 test = false
 doctest = false

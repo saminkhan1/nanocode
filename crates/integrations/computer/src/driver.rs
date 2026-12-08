@@ -19,6 +19,16 @@ const SEARCH: &[&str] = &[
     "/usr/local/bin/cua-driver",
     "/opt/homebrew/bin/cua-driver",
 ];
+const WINDOWS_SEARCH: &[(&str, &[&str])] = &[
+    (
+        "LOCALAPPDATA",
+        &["Programs", "Cua", "cua-driver", "bin", "cua-driver.exe"],
+    ),
+    (
+        "USERPROFILE",
+        &[".cua-driver", "packages", "current", "cua-driver.exe"],
+    ),
+];
 const LAUNCH: Duration = Duration::from_secs(20);
 const FIRST_READ: Duration = Duration::from_millis(60);
 const SETTLE: Duration = Duration::from_millis(400);
@@ -49,10 +59,25 @@ impl Install {
     }
 
     pub fn installed() -> Option<Self> {
-        let home = std::env::var_os("HOME").map(PathBuf::from)?;
-        SEARCH
-            .iter()
-            .map(|path| home.join(path))
+        let var = |name| std::env::var_os(name).map(PathBuf::from);
+        let binary = format!("cua-driver{}", std::env::consts::EXE_SUFFIX);
+        let paths = std::env::var_os("PATH").unwrap_or_default();
+        let on_path = std::env::split_paths(&paths)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(|dir| dir.join(&binary));
+        let home = var("HOME");
+        let searched = SEARCH.iter().filter_map(|path| match Path::new(path) {
+            path if path.is_absolute() => Some(path.to_path_buf()),
+            path => home.as_ref().map(|home| home.join(path)),
+        });
+        let windows = WINDOWS_SEARCH.iter().filter_map(|(base, path)| {
+            var(base).map(|base| path.iter().fold(base, |dir, part| dir.join(part)))
+        });
+        var("CUA_DRIVER_PATH")
+            .into_iter()
+            .chain(on_path)
+            .chain(windows)
+            .chain(searched)
             .find(|path| path.is_file())
             .map(|path| Self::new(path, false))
     }
