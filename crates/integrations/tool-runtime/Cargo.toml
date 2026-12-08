@@ -41,6 +41,9 @@ nanocode-platform.workspace = true
 [lints]
 workspace = true
 
+[[test]]
+name = "mcp_resolve"
+
 [lib]
 test = false
 doctest = false
