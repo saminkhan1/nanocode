@@ -749,7 +749,7 @@ fn refused() -> nanocode::process::ExecCommandResult {
     }
 }
 
-struct NoFiles;
+pub(crate) struct NoFiles;
 
 impl nanocode::process::FileHost for NoFiles {
     fn read<'a>(

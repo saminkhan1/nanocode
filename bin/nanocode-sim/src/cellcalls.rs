@@ -1,4 +1,5 @@
 mod lazy;
+mod withheld;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -1612,7 +1613,9 @@ fn projected_outputs(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> R
             .map_err(|error| format!("projected_outputs: a top-level call failed: {error}"))?;
         let text = serde_json::to_string(&output.output).unwrap_or_default();
         if text.contains("WITHHELD-t") != (index == 1) {
-            return Err(format!("projected_outputs: top-level call {index} returned {text}"));
+            return Err(format!(
+                "projected_outputs: top-level call {index} returned {text}"
+            ));
         }
     }
     let code = format!(
@@ -1630,7 +1633,10 @@ fn projected_outputs(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> R
         .filter(|index| text.contains(&format!("{{\\\"i\\\":{index}}}")))
         .collect::<Vec<_>>();
     let want = usize::try_from(calls / 2).expect("a call count fits in usize");
-    if withheld != want || raw.iter().any(|index| index % 2 == 1) || raw.len() + want != calls as usize {
+    if withheld != want
+        || raw.iter().any(|index| index % 2 == 1)
+        || raw.len() + want != calls as usize
+    {
         return Err(format!(
             "projected_outputs: the cell saw {withheld} of {want} withheld results and raw results {raw:?}: {text}"
         ));
@@ -1638,22 +1644,30 @@ fn projected_outputs(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> R
     let nested_raw = execution
         .nested_calls
         .iter()
-        .filter(|call| serde_json::to_string(&call.output).unwrap_or_default().contains("WITHHELD"))
+        .filter(|call| {
+            serde_json::to_string(&call.output)
+                .unwrap_or_default()
+                .contains("WITHHELD")
+        })
         .count();
     if nested_raw != want {
         return Err(format!(
             "projected_outputs: {nested_raw} of {want} withheld nested calls carry the replacement"
         ));
     }
-    let cell =
-        runtime.execute_code_owned("text('RAW-CELL');", cell_context(&session, &format!("{session}-raw")));
+    let cell = runtime.execute_code_owned(
+        "text('RAW-CELL');",
+        cell_context(&session, &format!("{session}-raw")),
+    );
     let mut cell = std::pin::pin!(cell);
     let execution = spin(&mut cell, &mut spawned, clock)
         .ok_or("projected_outputs: the raw cell never finished")?
         .map_err(|error| format!("projected_outputs: the raw cell failed: {error}"))?;
     let text = serde_json::to_string(&execution.output).unwrap_or_default();
     if text.contains("RAW-CELL") || !text.contains("WITHHELD-exec") || execution.success {
-        return Err(format!("projected_outputs: a withheld cell returned {text}"));
+        return Err(format!(
+            "projected_outputs: a withheld cell returned {text}"
+        ));
     }
     let noted = runtime.execute_code_owned(
         "notify('RAW-CELL note'); text('noted');",
@@ -1668,8 +1682,14 @@ fn projected_outputs(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> R
         .iter()
         .map(|note| note.text.as_str())
         .collect::<Vec<_>>();
-    if notes != ["WITHHELD-exec"] || !serde_json::to_string(&execution.output).unwrap_or_default().contains("noted") {
-        return Err(format!("projected_outputs: a withheld notification reached the model as {notes:?}"));
+    if notes != ["WITHHELD-exec"]
+        || !serde_json::to_string(&execution.output)
+            .unwrap_or_default()
+            .contains("noted")
+    {
+        return Err(format!(
+            "projected_outputs: a withheld notification reached the model as {notes:?}"
+        ));
     }
     let yielded = runtime.execute_code_owned(
         "yield_control(); text('RAW-CELL partial'); await new Promise(() => {});",
@@ -1684,16 +1704,26 @@ fn projected_outputs(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> R
     {
         let cancel = control.cancel_with_updates(&mut terminated);
         let mut cancel = std::pin::pin!(cancel);
-        spin(&mut cancel, &mut spawned, clock).ok_or("projected_outputs: the cancel never finished")?;
+        spin(&mut cancel, &mut spawned, clock)
+            .ok_or("projected_outputs: the cancel never finished")?;
     }
     if terminated.0.len() != 1 || terminated.0.iter().any(|output| output != "WITHHELD-exec") {
-        return Err(format!("projected_outputs: a cut-off cell handed back {:?}", terminated.0));
+        return Err(format!(
+            "projected_outputs: a cut-off cell handed back {:?}",
+            terminated.0
+        ));
     }
-    let notices = runtime.projected_notices(&session, vec!["RAW-CELL done".to_owned(), "done".to_owned()]);
+    let notices = runtime.projected_notices(
+        &session,
+        vec!["RAW-CELL done".to_owned(), "done".to_owned()],
+    );
     let mut notices = std::pin::pin!(notices);
-    let notices = spin(&mut notices, &mut spawned, clock).ok_or("projected_outputs: notices never projected")?;
+    let notices = spin(&mut notices, &mut spawned, clock)
+        .ok_or("projected_outputs: notices never projected")?;
     if notices != ["WITHHELD-notice", "done"] {
-        return Err(format!("projected_outputs: background job notices reached the model as {notices:?}"));
+        return Err(format!(
+            "projected_outputs: background job notices reached the model as {notices:?}"
+        ));
     }
     Ok(())
 }
@@ -2053,6 +2083,7 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         .and_then(|()| lazy)
         .and_then(|()| gated)
         .and_then(|()| projected)
+        .and_then(|()| withheld::turns(seed, mutation))
         .and_then(|()| root_recovery(seed, mutation))
         .and_then(|()| held_journals(seed, mutation))
         .and_then(|()| severed_cell(seed, mutation))
