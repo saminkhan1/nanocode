@@ -1103,10 +1103,12 @@ impl DynamicToolProvider for Mcp {
 }
 
 /// A failed call the server may have received and run (its transport dropped after sending, or it timed out): the
-/// error carries nanocode's `outcome_unknown` marker, so no caller records it as a call that did not run.
+/// error carries nanocode's `outcome_unknown` marker, so no caller records it as a call that did not run. `error` is
+/// what Code Mode throws to the script (`failureText`), as in its own interrupted-call result.
 fn outcome_unknown(message: String) -> ToolOutput {
-    ToolOutput::error(message)
-        .with_structured_result(json!({"outcome": "unknown", "outcome_unknown": true}))
+    ToolOutput::error(message.clone()).with_structured_result(
+        json!({"outcome": "unknown", "outcome_unknown": true, "error": message}),
+    )
 }
 
 async fn execute_mcp_entry(
