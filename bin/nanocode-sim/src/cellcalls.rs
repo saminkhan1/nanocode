@@ -1572,7 +1572,8 @@ impl EffectGate for Withholding {
 }
 
 /// What a gate projects replaces the output everywhere a model could read it: a top-level call's result, each
-/// nested call's result before the cell sees it (and in the cell's `nested_calls`), and the cell's own output.
+/// nested call's result before the cell sees it (and in the cell's `nested_calls`), the cell's own output and each
+/// of its notifications, a cell's unread output when a cancel cuts it off, and a background job notice.
 fn projected_outputs(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Result<(), String> {
     nanocode_tool_runtime::sim::mutate(if mutation == CellCallsMutation::KeepsRaw {
         nanocode_tool_runtime::sim::Mutation::KeepsRaw
@@ -1654,7 +1655,59 @@ fn projected_outputs(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> R
     if text.contains("RAW-CELL") || !text.contains("WITHHELD-exec") || execution.success {
         return Err(format!("projected_outputs: a withheld cell returned {text}"));
     }
+    let noted = runtime.execute_code_owned(
+        "notify('RAW-CELL note'); text('noted');",
+        cell_context(&session, &format!("{session}-note")),
+    );
+    let mut noted = std::pin::pin!(noted);
+    let execution = spin(&mut noted, &mut spawned, clock)
+        .ok_or("projected_outputs: the notifying cell never finished")?
+        .map_err(|error| format!("projected_outputs: the notifying cell failed: {error}"))?;
+    let notes = execution
+        .notifications
+        .iter()
+        .map(|note| note.text.as_str())
+        .collect::<Vec<_>>();
+    if notes != ["WITHHELD-exec"] || !serde_json::to_string(&execution.output).unwrap_or_default().contains("noted") {
+        return Err(format!("projected_outputs: a withheld notification reached the model as {notes:?}"));
+    }
+    let yielded = runtime.execute_code_owned(
+        "yield_control(); text('RAW-CELL partial'); await new Promise(() => {});",
+        cell_context(&session, &format!("{session}-cut")),
+    );
+    let mut yielded = std::pin::pin!(yielded);
+    spin(&mut yielded, &mut spawned, clock)
+        .ok_or("projected_outputs: the yielding cell never yielded")?
+        .map_err(|error| format!("projected_outputs: the yielding cell failed: {error}"))?;
+    let control = runtime.control();
+    let mut terminated = Terminated::default();
+    {
+        let cancel = control.cancel_with_updates(&mut terminated);
+        let mut cancel = std::pin::pin!(cancel);
+        spin(&mut cancel, &mut spawned, clock).ok_or("projected_outputs: the cancel never finished")?;
+    }
+    if terminated.0.len() != 1 || terminated.0.iter().any(|output| output != "WITHHELD-exec") {
+        return Err(format!("projected_outputs: a cut-off cell handed back {:?}", terminated.0));
+    }
+    let notices = runtime.projected_notices(&session, vec!["RAW-CELL done".to_owned(), "done".to_owned()]);
+    let mut notices = std::pin::pin!(notices);
+    let notices = spin(&mut notices, &mut spawned, clock).ok_or("projected_outputs: notices never projected")?;
+    if notices != ["WITHHELD-notice", "done"] {
+        return Err(format!("projected_outputs: background job notices reached the model as {notices:?}"));
+    }
     Ok(())
+}
+
+/// The partial output of each cell a cancel cut off.
+#[derive(Default)]
+struct Terminated(Vec<String>);
+
+impl CodeModeObserver for Terminated {
+    fn update(&mut self, _update: CodeModeUpdate<'_>) {}
+
+    fn cell_terminated(&mut self, _origin_call_id: &str, output: &str) {
+        self.0.push(output.to_owned());
+    }
 }
 
 fn nested_call(start: u64, ticks: u64) -> NestedToolCall {

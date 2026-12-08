@@ -400,6 +400,7 @@ impl NanoTools {
             true => self.hold,
             false => Duration::ZERO,
         };
+        let mut notices = self.runtime.projected_notices(&self.session, notices).await;
         let unavailable = match self.runtime.hand_notices(&self.session, hold).await {
             Ok(hand) => {
                 notices.extend(hand.notices);

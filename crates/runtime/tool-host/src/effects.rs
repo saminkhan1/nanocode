@@ -5,8 +5,9 @@ use nanocode_sync::OnceCell;
 use nanocode_tool_contracts::{CellGate, ToolCallFuture};
 use nanocode_tools::{EffectKey, ToolContext, ToolInput, ToolOutput};
 pub use nanocode_turnlog::EffectClass;
+use nanocode_types_core::tools::{ToolOutputBody, ToolOutputContent};
 
-use crate::embedded::HostFuture;
+use crate::embedded::{CodeModeObserver, CodeModeUpdate, HostFuture};
 
 pub struct EffectCall<'a> {
     pub call_id: &'a str,
@@ -67,7 +68,9 @@ pub trait EffectGate: Send + Sync + 'static {
 
     /// What the model gets in place of `output`, or `None` to keep it. Every backend's history, compaction, forks
     /// and reopened sessions then carry only the replacement, so the original is the gate's to keep. It runs after
-    /// `after` (`after_nested` for a Code Mode call) and on a cell's own output from `exec` or `wait`.
+    /// `after` (`after_nested` for a Code Mode call), on a recovered call's output, on a cell's own output and each
+    /// of its notifications from `exec`, `wait` or `recover_code`, on a cell's partial output when a cancel cuts it
+    /// off, and on each background job notice (`tool` is [`NOTICE`], `call_id` the session id).
     fn project<'a>(
         &'a self,
         _call_id: &'a str,
@@ -150,7 +153,32 @@ pub(crate) async fn projected(
     }
 }
 
-/// A Code Mode cell's own output, from `exec` or `wait`, projected like a call's.
+/// `text` (a notice, a cell's notification or its cut-off output), or the text of the gate's replacement for it.
+pub(crate) async fn projected_text(
+    gate: &Arc<dyn EffectGate>,
+    call_id: &str,
+    tool: &str,
+    text: String,
+) -> String {
+    if crate::sim::mutated(crate::sim::Mutation::KeepsRaw) {
+        return text;
+    }
+    let output = ToolOutput::text(text);
+    let output = gate.project(call_id, tool, &output).await.unwrap_or(output);
+    match output.output {
+        ToolOutputBody::Text(text) => text,
+        ToolOutputBody::Content(content) => content
+            .into_iter()
+            .filter_map(|item| match item {
+                ToolOutputContent::InputText { text } => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+/// A Code Mode cell's own output and each of its notifications, from `exec` or `wait`, projected like a call's.
 pub(crate) async fn projected_cell(
     gate: Option<&Arc<dyn EffectGate>>,
     call_id: &str,
@@ -169,10 +197,58 @@ pub(crate) async fn projected_cell(
     let output = gate.project(call_id, tool, &output).await.unwrap_or(output);
     execution.output = output.output;
     execution.success = output.success;
+    for notification in &mut execution.notifications {
+        let text = std::mem::take(&mut notification.text);
+        notification.text = projected_text(gate, &notification.call_id, tool, text).await;
+    }
+}
+
+/// Forwards a cancel's updates, but holds each cut-off cell's partial output (`cell_terminated`, which is not async)
+/// until [`HeldPartials::deliver`] has had the gate project it.
+pub(crate) struct HeldPartials<'a> {
+    observer: &'a mut dyn CodeModeObserver,
+    partials: Vec<(String, String)>,
+}
+
+impl<'a> HeldPartials<'a> {
+    pub(crate) fn new(observer: &'a mut dyn CodeModeObserver) -> Self {
+        Self {
+            observer,
+            partials: Vec::new(),
+        }
+    }
+
+    pub(crate) async fn deliver(self, gate: &Arc<dyn EffectGate>) {
+        for (origin_call_id, output) in self.partials {
+            let output = projected_text(gate, &origin_call_id, EXEC, output).await;
+            self.observer.cell_terminated(&origin_call_id, &output);
+        }
+    }
+}
+
+impl CodeModeObserver for HeldPartials<'_> {
+    fn update(&mut self, update: CodeModeUpdate<'_>) {
+        self.observer.update(update);
+    }
+
+    fn completed(&mut self) {
+        self.observer.completed();
+    }
+
+    fn cell_terminated(&mut self, origin_call_id: &str, output: &str) {
+        self.partials
+            .push((origin_call_id.to_owned(), output.to_owned()));
+    }
+
+    fn yield_extended(&mut self, remaining: std::time::Duration) {
+        self.observer.yield_extended(remaining);
+    }
 }
 
 pub(crate) const EXEC: &str = "exec";
 pub(crate) const WAIT: &str = "wait";
+/// The `tool` a background job notice is projected as.
+pub const NOTICE: &str = "notice";
 
 pub(crate) async fn ended<E>(
     deferred: Option<&Deferred>,
