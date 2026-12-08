@@ -58,27 +58,37 @@ impl Install {
         self
     }
 
+    /// The first executable among `CUA_DRIVER_PATH`, `PATH`, the Windows install
+    /// dirs (on Windows) and `SEARCH`. Every candidate is absolute, so the file
+    /// checked is the file spawned and the working directory is never searched.
     pub fn installed() -> Option<Self> {
-        let var = |name| std::env::var_os(name).map(PathBuf::from);
+        let var = |name| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        };
         let binary = format!("cua-driver{}", std::env::consts::EXE_SUFFIX);
         let paths = std::env::var_os("PATH").unwrap_or_default();
         let on_path = std::env::split_paths(&paths)
-            .filter(|dir| !dir.as_os_str().is_empty())
+            .filter(|dir| dir.is_absolute())
             .map(|dir| dir.join(&binary));
         let home = var("HOME");
         let searched = SEARCH.iter().filter_map(|path| match Path::new(path) {
             path if path.is_absolute() => Some(path.to_path_buf()),
             path => home.as_ref().map(|home| home.join(path)),
         });
-        let windows = WINDOWS_SEARCH.iter().filter_map(|(base, path)| {
-            var(base).map(|base| path.iter().fold(base, |dir, part| dir.join(part)))
-        });
+        let windows = WINDOWS_SEARCH
+            .iter()
+            .filter(|_| cfg!(windows))
+            .filter_map(|(base, path)| {
+                var(base).map(|base| path.iter().fold(base, |dir, part| dir.join(part)))
+            });
         var("CUA_DRIVER_PATH")
             .into_iter()
             .chain(on_path)
             .chain(windows)
             .chain(searched)
-            .find(|path| path.is_file())
+            .find(|path| executable(path))
             .map(|path| Self::new(path, false))
     }
 
@@ -93,6 +103,18 @@ impl Install {
         }
         command
     }
+}
+
+#[cfg(unix)]
+fn executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn executable(path: &Path) -> bool {
+    path.is_file()
 }
 
 pub struct McpClient {
