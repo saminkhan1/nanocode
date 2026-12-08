@@ -31,9 +31,10 @@ use nanocode::{
     tools::ToolContext,
 };
 use nanocode_backend_claude_client::{
-    ClaudeToolSpec, ContentBlock, ContentDelta, Effort, Message, MessagesRequest, OutputConfig,
-    Role, ServerToolDefinition, StopReason, StreamEvent, ToolDefinition as ClaudeToolDefinition,
-    openai_responses,
+    ANTHROPIC_SUBSCRIPTION_MESSAGES_URL, ClaudeToolSpec, ContentBlock, ContentDelta, Effort,
+    Message, MessagesRequest, OutputConfig, Role, ServerToolDefinition, StopReason, StreamEvent,
+    ToolDefinition as ClaudeToolDefinition, openai_responses,
+    sim::{self as claude_client_sim, Mutation as ClaudeClientRule},
     transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
 };
 use nanocode_gatelog::{AtRisk, Codec, SqlGates, ThinkingRetention};
@@ -62,8 +63,10 @@ pub enum CrossProviderParityMutation {
     ClaudeOpenAiEffortDrift,
     ClaudeOpenAiRefusalDrift,
     ClaudeOpenAiSanitizeDrift,
+    ClaudeOpenAiFirstPartyRetarget,
     CodexAnthropicCacheDrift,
     CodexAnthropicFreeformDrift,
+    CodexAnthropicFirstPartyRetarget,
 }
 
 impl CrossProviderParityMutation {
@@ -73,8 +76,10 @@ impl CrossProviderParityMutation {
             "claude_openai_effort_drift" => Some(Self::ClaudeOpenAiEffortDrift),
             "claude_openai_refusal_drift" => Some(Self::ClaudeOpenAiRefusalDrift),
             "claude_openai_sanitize_drift" => Some(Self::ClaudeOpenAiSanitizeDrift),
+            "claude_openai_first_party_retarget" => Some(Self::ClaudeOpenAiFirstPartyRetarget),
             "codex_anthropic_cache_drift" => Some(Self::CodexAnthropicCacheDrift),
             "codex_anthropic_freeform_drift" => Some(Self::CodexAnthropicFreeformDrift),
+            "codex_anthropic_first_party_retarget" => Some(Self::CodexAnthropicFirstPartyRetarget),
             _ => None,
         }
     }
@@ -85,8 +90,10 @@ impl CrossProviderParityMutation {
             Self::ClaudeOpenAiEffortDrift => "claude_openai_effort_drift",
             Self::ClaudeOpenAiRefusalDrift => "claude_openai_refusal_drift",
             Self::ClaudeOpenAiSanitizeDrift => "claude_openai_sanitize_drift",
+            Self::ClaudeOpenAiFirstPartyRetarget => "claude_openai_first_party_retarget",
             Self::CodexAnthropicCacheDrift => "codex_anthropic_cache_drift",
             Self::CodexAnthropicFreeformDrift => "codex_anthropic_freeform_drift",
+            Self::CodexAnthropicFirstPartyRetarget => "codex_anthropic_first_party_retarget",
         }
     }
 
@@ -95,10 +102,19 @@ impl CrossProviderParityMutation {
             "claude_openai_effort_drift",
             "claude_openai_refusal_drift",
             "claude_openai_sanitize_drift",
+            "claude_openai_first_party_retarget",
             "codex_anthropic_cache_drift",
             "codex_anthropic_freeform_drift",
+            "codex_anthropic_first_party_retarget",
         ]
         .join("|")
+    }
+
+    const fn claude_client_rule(self) -> ClaudeClientRule {
+        match self {
+            Self::ClaudeOpenAiFirstPartyRetarget => ClaudeClientRule::OpenAiFirstPartyRetarget,
+            _ => ClaudeClientRule::None,
+        }
     }
 }
 
@@ -107,6 +123,7 @@ pub struct CrossProviderParityStats {
     pub claude_openai_wire: u64,
     pub claude_openai_stream: u64,
     pub claude_openai_e2e: u64,
+    pub claude_openai_refused: u64,
     pub codex_anthropic_wire: u64,
     pub codex_anthropic_stream: u64,
     pub codex_anthropic_e2e: u64,
@@ -118,6 +135,7 @@ impl CrossProviderParityStats {
         self.claude_openai_wire += other.claude_openai_wire;
         self.claude_openai_stream += other.claude_openai_stream;
         self.claude_openai_e2e += other.claude_openai_e2e;
+        self.claude_openai_refused += other.claude_openai_refused;
         self.codex_anthropic_wire += other.codex_anthropic_wire;
         self.codex_anthropic_stream += other.codex_anthropic_stream;
         self.codex_anthropic_e2e += other.codex_anthropic_e2e;
@@ -631,27 +649,28 @@ fn check_claude_openai_wire(
     }
     stats.claude_openai_wire += 1;
 
-    let ep_api_default =
-        openai_responses::endpoint_url("https://api.anthropic.com/v1/messages", false);
-    let ep_api_empty = openai_responses::endpoint_url("", false);
-    let ep_sub_default =
-        openai_responses::endpoint_url("https://api.anthropic.com/v1/messages?beta=true", true);
-    let ep_sub_empty = openai_responses::endpoint_url("", true);
-    let ep_custom_msg =
-        openai_responses::endpoint_url("https://proxy.sim/v1/messages?beta=true", false);
-    let ep_custom_base = openai_responses::endpoint_url("https://proxy.sim/v1", false);
-    let ep_custom_resp = openai_responses::endpoint_url("https://proxy.sim/v1/responses", false);
-    if ep_api_default != "https://api.openai.com/v1/responses"
-        || ep_api_empty != "https://api.openai.com/v1/responses"
-        || ep_sub_default != "https://chatgpt.com/backend-api/codex/responses"
-        || ep_sub_empty != "https://chatgpt.com/backend-api/codex/responses"
-        || ep_custom_msg != "https://proxy.sim/v1/responses"
-        || ep_custom_base != "https://proxy.sim/v1/responses"
-        || ep_custom_resp != "https://proxy.sim/v1/responses"
-    {
-        return Err(format!(
-            "Claude->OpenAI endpoint_url mismatch: api={ep_api_default} sub={ep_sub_default} custom={ep_custom_msg}/{ep_custom_base}"
-        ));
+    for (configured, expected) in [
+        (
+            "https://api.openai.com/v1/responses",
+            "https://api.openai.com/v1/responses",
+        ),
+        (
+            "https://proxy.sim/v1/messages?beta=true",
+            "https://proxy.sim/v1/responses",
+        ),
+        ("https://proxy.sim/v1", "https://proxy.sim/v1/responses"),
+        (
+            "https://proxy.sim/v1/responses",
+            "https://proxy.sim/v1/responses",
+        ),
+    ] {
+        let endpoint = openai_responses::endpoint_url(configured, "gpt-6.2-astra", false)
+            .map_err(|error| format!("Claude->OpenAI endpoint_url({configured}): {error}"))?;
+        if endpoint != expected {
+            return Err(format!(
+                "Claude->OpenAI endpoint_url({configured}) = {endpoint}, expected {expected}"
+            ));
+        }
     }
     stats.claude_openai_wire += 1;
 
@@ -666,9 +685,8 @@ fn check_claude_openai_wire(
         "anthropic-dangerous-direct-browser-access",
         HeaderValue::from_static("true"),
     );
-    let api_headers =
-        openai_responses::wire_headers(raw_headers.clone(), "sess-api-1", false, false)
-            .map_err(|error| format!("wire_headers api: {error}"))?;
+    let api_headers = openai_responses::wire_headers(raw_headers.clone(), false)
+        .map_err(|error| format!("wire_headers api: {error}"))?;
     if api_headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -686,22 +704,22 @@ fn check_claude_openai_wire(
         ));
     }
 
-    let sub_headers = openai_responses::wire_headers(raw_headers, "sess-sub-1", true, true)
-        .map_err(|error| format!("wire_headers sub: {error}"))?;
-    if sub_headers
+    let hedge_headers = openai_responses::wire_headers(raw_headers, true)
+        .map_err(|error| format!("wire_headers hedge: {error}"))?;
+    if hedge_headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         != Some("Bearer sk-wire-test")
-        || sub_headers.contains_key("anthropic-version")
-        || sub_headers.get("originator").and_then(|v| v.to_str().ok()) != Some("codex_cli_rs")
-        || sub_headers.get("session_id").and_then(|v| v.to_str().ok()) != Some("sess-sub-1")
-        || sub_headers
+        || hedge_headers.contains_key("anthropic-version")
+        || hedge_headers.contains_key("originator")
+        || hedge_headers.contains_key("session_id")
+        || hedge_headers
             .get("x-nanocode-hedge")
             .and_then(|v| v.to_str().ok())
             != Some("1")
     {
         return Err(format!(
-            "Claude->OpenAI subscription wire_headers mismatch: {sub_headers:?}"
+            "Claude->OpenAI hedge wire_headers mismatch: {hedge_headers:?}"
         ));
     }
     stats.claude_openai_wire += 1;
@@ -788,7 +806,7 @@ fn check_claude_openai_wire(
         let sess_key = format!("sess-claude-openai-{model}-{seed}");
         let req_bytes =
             serde_json::to_vec(&req).map_err(|error| format!("encode MessagesRequest: {error}"))?;
-        let raw_api = openai_responses::build_request_body(&req_bytes, &sess_key, false, true)
+        let raw_api = openai_responses::build_request_body(&req_bytes, &sess_key, true)
             .map_err(|error| format!("build_request_body({model}, api): {error}"))?;
         let mut api_body: Value =
             serde_json::from_slice(&raw_api).map_err(|error| format!("parse api body: {error}"))?;
@@ -872,18 +890,8 @@ fn check_claude_openai_wire(
             ));
         }
 
-        let raw_sub = openai_responses::build_request_body(&req_bytes, &sess_key, true, true)
-            .map_err(|error| format!("build_request_body({model}, sub): {error}"))?;
-        let sub_body: Value =
-            serde_json::from_slice(&raw_sub).map_err(|error| format!("parse sub body: {error}"))?;
-        if sub_body.get("max_output_tokens").is_some() {
-            return Err(format!(
-                "max_output_tokens must be omitted on ChatGPT subscription for {model}: {sub_body}"
-            ));
-        }
         *digest = fnv(*digest, &raw_api);
-        *digest = fnv(*digest, &raw_sub);
-        stats.claude_openai_wire += 2;
+        stats.claude_openai_wire += 1;
     }
 
     let unbound_empty_reasoning = json!({
@@ -947,9 +955,8 @@ fn check_claude_openai_wire(
     });
     let sanitize_bytes = serde_json::to_vec(&sanitize_req)
         .map_err(|error| format!("encode sanitize_req: {error}"))?;
-    let sanitize_raw =
-        openai_responses::build_request_body(&sanitize_bytes, "sess-sanitize", true, true)
-            .map_err(|error| format!("build_request_body(sanitize): {error}"))?;
+    let sanitize_raw = openai_responses::build_request_body(&sanitize_bytes, "sess-sanitize", true)
+        .map_err(|error| format!("build_request_body(sanitize): {error}"))?;
     let mut sanitize_body: Value = serde_json::from_slice(&sanitize_raw)
         .map_err(|error| format!("parse sanitize_body: {error}"))?;
     if mutation == CrossProviderParityMutation::ClaudeOpenAiSanitizeDrift
@@ -1332,6 +1339,182 @@ async fn check_claude_openai_streams(
     Ok((digest, 6))
 }
 
+fn claude_openai_refusal(
+    model: &str,
+    label: &str,
+    host: &str,
+    outcome: Result<(), String>,
+) -> Result<u64, String> {
+    let message = match outcome {
+        Ok(()) => {
+            return Err(format!(
+                "claude->{model} on {label} ({host}) succeeded; expected a refusal"
+            ));
+        }
+        Err(message) => message,
+    };
+    if !message.contains(model)
+        || !message.contains(host)
+        || !message.contains("OPENAI_API_KEY")
+        || !message.contains("Codex harness")
+    {
+        return Err(format!(
+            "claude->{model} on {label} ({host}) refusal does not name the model, host and fix: {message}"
+        ));
+    }
+    Ok(fnv(0xcbf29ce484222325_u64, message.as_bytes()))
+}
+
+async fn check_claude_openai_first_party_refused(
+    seed: u64,
+    clock: &Arc<Clock>,
+) -> Result<(u64, u64), String> {
+    let mut digest = 0xcbf29ce484222325_u64;
+    let mut refused = 0;
+    let mut oauth = HeaderMap::new();
+    oauth.insert(
+        "authorization",
+        HeaderValue::from_static("Bearer sk-ant-oat-sim"),
+    );
+    for model in [
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "openai/gpt-6.2-astra",
+        "o3",
+        "codex-mini",
+    ] {
+        let clients = [
+            (
+                "api key",
+                "api.anthropic.com",
+                ClaudeClient::official(ClaudeClient::http_client(), "sk-ant-sim"),
+            ),
+            (
+                "empty endpoint",
+                "api.anthropic.com",
+                ClaudeClient::new(ClaudeClient::http_client(), "", "sk-ant-sim"),
+            ),
+            (
+                "subscription",
+                "api.anthropic.com",
+                ClaudeClient::with_auth_headers(
+                    ClaudeClient::http_client(),
+                    ANTHROPIC_SUBSCRIPTION_MESSAGES_URL,
+                    oauth.clone(),
+                )
+                .subscription_compatibility(),
+            ),
+            (
+                "subscription proxy",
+                "proxy.sim",
+                ClaudeClient::with_auth_headers(
+                    ClaudeClient::http_client(),
+                    "https://proxy.sim/v1/messages",
+                    oauth.clone(),
+                )
+                .subscription_compatibility(),
+            ),
+        ];
+        for (label, host, client) in clients {
+            let transport = Arc::new(ScriptedClaudeTransport::new(Vec::new()));
+            let client = client.with_transport(TransportProxy(Arc::clone(&transport)));
+            let request = MessagesRequest {
+                model: model.to_owned(),
+                max_tokens: 1024,
+                cache_control: None,
+                output_config: None,
+                speed: None,
+                tool_choice: None,
+                thinking: None,
+                context_management: None,
+                compaction: None,
+                diagnostics: None,
+                system: None,
+                messages: vec![Message::text(Role::User, "Reply with exactly: OK")],
+                container: None,
+                tools: Vec::new(),
+                effort_updates: false,
+            };
+            let streamed = client.stream(&request).await;
+            let created = client.create(&request).await;
+            let calls = transport.captured();
+            if let Some(call) = calls.first() {
+                return Err(format!(
+                    "claude->{model} on {label} ({host}) sent {} request(s) to {}; expected a refusal before transport",
+                    calls.len(),
+                    call.endpoint
+                ));
+            }
+            for outcome in [streamed.map(drop), created.map(drop)] {
+                if let Err(error) = &outcome
+                    && error.is_transient()
+                {
+                    return Err(format!(
+                        "claude->{model} on {label} ({host}) refusal is retryable: {error}"
+                    ));
+                }
+                let outcome = outcome.map_err(|error| error.to_string());
+                let refusal = claude_openai_refusal(model, label, host, outcome)?;
+                digest = fnv(digest, &refusal.to_le_bytes());
+            }
+            refused += 1;
+        }
+    }
+
+    let transport = Arc::new(ScriptedClaudeTransport::new(Vec::new()));
+    let client = ClaudeClient::official(ClaudeClient::http_client(), "sk-ant-sim")
+        .with_transport(TransportProxy(Arc::clone(&transport)));
+    let kv = SimSql::open(seed.wrapping_add(29), clock);
+    let store =
+        nanocode::session_store(kv.store()).map_err(|error| format!("session store: {error}"))?;
+    let runtime = Nanocode::builder()
+        .tools(build_probe_tools("claude-openai-refused")?)
+        .runner_management(false)
+        .workspace(std::env::temp_dir())
+        .claude(ClaudeHarness::new(client))
+        .durability(store)
+        .build()
+        .map_err(|error| format!("claude runtime build: {error}"))?;
+    let (agent, events) = runtime
+        .spawn()
+        .harness_model(ModelSelection::new(HarnessFamily::Claude, "gpt-6.2-astra"))
+        .build()
+        .await
+        .map_err(|error| format!("spawn claude->gpt-6.2-astra on api.anthropic.com: {error}"))?;
+    drop(events);
+    let outcome = match agent
+        .prompt(PromptRequest::new("Reply with exactly: OK"))
+        .await
+    {
+        Ok(turn) => turn
+            .result()
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string()),
+        Err(error) => Err(error.to_string()),
+    };
+    agent
+        .shutdown()
+        .await
+        .map_err(|error| format!("refused agent shutdown: {error}"))?;
+    runtime
+        .shutdown()
+        .await
+        .map_err(|error| format!("refused runtime shutdown: {error}"))?;
+    let calls = transport.captured();
+    if let Some(call) = calls.first() {
+        return Err(format!(
+            "agent claude->gpt-6.2-astra on api.anthropic.com sent {} request(s) to {}; expected a refusal before transport",
+            calls.len(),
+            call.endpoint
+        ));
+    }
+    let refusal = claude_openai_refusal("gpt-6.2-astra", "agent", "api.anthropic.com", outcome)?;
+    digest = fnv(digest, &refusal.to_le_bytes());
+    refused += 1;
+    Ok((digest, refused))
+}
+
 async fn run_claude_openai_e2e_one(
     seed: u64,
     clock: &Arc<Clock>,
@@ -1373,14 +1556,9 @@ async fn run_claude_openai_e2e_one(
         let lite_opt = lite.clone();
         let sim_opt = sim_sql.clone();
         async move {
-            let client = ClaudeClient::messages_api(
-                "https://api.anthropic.com/v1/messages",
-                "sk-sim-openai",
-                Duration::from_secs(10),
-                Duration::from_secs(600),
-            )
-            .map_err(|error| format!("claude client: {error}"))?
-            .with_transport(TransportProxy(transport));
+            let client =
+                ClaudeClient::with_api_key("https://api.openai.com/v1/responses", "sk-sim-openai")
+                    .with_transport(TransportProxy(transport));
             let tools = build_probe_tools("claude-openai-probe")?;
             let builder = Nanocode::builder()
                 .tools(tools)
@@ -1608,8 +1786,8 @@ fn check_codex_anthropic_wire(
     }
     stats.codex_anthropic_wire += 1;
 
-    let ep_api = codex_anthropic::endpoint_url("https://api.openai.com/v1", false);
-    let ep_sub = codex_anthropic::endpoint_url("https://chatgpt.com/backend-api/codex", true);
+    let ep_api = codex_anthropic::endpoint_url("https://api.anthropic.com/v1", false);
+    let ep_sub = codex_anthropic::endpoint_url("https://api.anthropic.com/v1", true);
     let ep_empty_api = codex_anthropic::endpoint_url("", false);
     let ep_empty_sub = codex_anthropic::endpoint_url("", true);
     let ep_custom_api = codex_anthropic::endpoint_url("https://gw.sim/v1", false);
@@ -2092,7 +2270,7 @@ async fn check_codex_anthropic_streams(
 
     let sender = Arc::new(ScriptedCodexSender::new(vec![main_sse]));
     let openai = OpenAi::builder(OpenAiAuth::api_key("sk-sim-anth"))
-        .api_base_url("https://api.openai.com/v1")
+        .api_base_url("https://api.anthropic.com/v1")
         .transport(ResponsesTransport::Https)
         .host_transport(ScriptedCodexHostTransport(Arc::clone(&sender)))
         .model(
@@ -2179,7 +2357,7 @@ async fn check_codex_anthropic_streams(
 
     let sender_refusal = Arc::new(ScriptedCodexSender::new(vec![refusal_sse]));
     let openai_refusal = OpenAi::builder(OpenAiAuth::api_key("sk-sim-anth"))
-        .api_base_url("https://api.openai.com/v1")
+        .api_base_url("https://api.anthropic.com/v1")
         .transport(ResponsesTransport::Https)
         .host_transport(ScriptedCodexHostTransport(sender_refusal))
         .model(
@@ -2208,7 +2386,7 @@ async fn check_codex_anthropic_streams(
 
     let sender_max = Arc::new(ScriptedCodexSender::new(vec![max_tokens_sse]));
     let openai_max = OpenAi::builder(OpenAiAuth::api_key("sk-sim-anth"))
-        .api_base_url("https://api.openai.com/v1")
+        .api_base_url("https://api.anthropic.com/v1")
         .transport(ResponsesTransport::Https)
         .host_transport(ScriptedCodexHostTransport(sender_max))
         .model(
@@ -2239,6 +2417,258 @@ async fn check_codex_anthropic_streams(
     digest = fnv(digest, completed.output_text().as_bytes());
     digest = fnv(digest, b"codex_anthropic_streams_ok");
     Ok((digest, 3))
+}
+
+async fn check_codex_anthropic_first_party_refused(
+    seed: u64,
+    clock: &Arc<Clock>,
+    mutation: CrossProviderParityMutation,
+) -> Result<u64, String> {
+    nanocode_backend_codex::client::sim::mutate(
+        if mutation == CrossProviderParityMutation::CodexAnthropicFirstPartyRetarget {
+            nanocode_backend_codex::client::sim::Mutation::AnthropicFirstPartyRetarget
+        } else {
+            nanocode_backend_codex::client::sim::Mutation::None
+        },
+    );
+    let model = "claude-opus-5-5";
+    let parsed: Model = model
+        .parse()
+        .map_err(|error| format!("parse model {model}: {error}"))?;
+    let reply = format!("{model}-first-party-{seed}");
+    let refused = |error: Option<&nanocode::codex::transport::ResponsesError>,
+                   shown: &str,
+                   host: &str,
+                   held: &str| {
+        matches!(
+            error,
+            Some(source @ nanocode::codex::transport::ResponsesError::CrossVendorModel { .. })
+                if source.retry_advice().is_none()
+        ) && shown.contains(model)
+            && shown.contains(host)
+            && shown.contains(held)
+            && shown.contains("ANTHROPIC_API_KEY")
+    };
+    let mut digest = 0xcbf29ce484222325_u64;
+    for (auth, base, host, held) in [
+        (
+            OpenAiAuth::api_key("sk-sim-openai"),
+            "https://api.openai.com/v1",
+            "api.openai.com",
+            "an OpenAI API key",
+        ),
+        (
+            OpenAiAuth::host_managed_chatgpt(),
+            "https://chatgpt.com/backend-api/codex",
+            "chatgpt.com",
+            "ChatGPT credentials",
+        ),
+        (
+            OpenAiAuth::host_managed_chatgpt(),
+            "https://gw.sim/v1",
+            "gw.sim",
+            "ChatGPT credentials",
+        ),
+    ] {
+        let sender = Arc::new(ScriptedCodexSender::new(vec![make_anthropic_final_sse(
+            model, &reply,
+        )]));
+        let openai = OpenAi::builder(auth)
+            .api_base_url(base)
+            .transport(ResponsesTransport::Https)
+            .host_transport(ScriptedCodexHostTransport(Arc::clone(&sender)))
+            .model(parsed)
+            .build()
+            .map_err(|error| format!("openai build for {base}: {error}"))?;
+        let mut session = openai
+            .instructions("First-party refusal check")
+            .build()
+            .map_err(|error| format!("session build for {base}: {error}"))?;
+        let outcome = session.turn().create("Reply with exactly: OK").await;
+        let calls = sender.captured();
+        let shown = match &outcome {
+            Ok(completed) => completed.output_text().to_owned(),
+            Err(error) => error.to_string(),
+        };
+        let error = outcome
+            .as_ref()
+            .err()
+            .and_then(|error| error.responses_error());
+        if !calls.is_empty() || !refused(error, &shown, host, held) {
+            return Err(format!(
+                "Codex client on {base} sent {model} to the transport instead of refusing it: calls={:?} outcome={shown:?}",
+                calls
+                    .iter()
+                    .map(|call| call.endpoint.as_str())
+                    .collect::<Vec<_>>()
+            ));
+        }
+        digest = fnv(digest, shown.as_bytes());
+    }
+
+    let sender = Arc::new(ScriptedCodexSender::new(vec![make_anthropic_final_sse(
+        model, &reply,
+    )]));
+    let openai = OpenAi::builder(OpenAiAuth::api_key("sk-sim-openai"))
+        .api_base_url("https://api.openai.com/v1")
+        .transport(ResponsesTransport::Https)
+        .host_transport(ScriptedCodexHostTransport(Arc::clone(&sender)))
+        .model(parsed)
+        .build()
+        .map_err(|error| format!("openai build: {error}"))?;
+    let store = nanocode::session_store(SimSql::open(seed.wrapping_add(41), clock).store())
+        .map_err(|error| format!("session store: {error}"))?;
+    let runtime = Nanocode::builder()
+        .tools(build_probe_tools("codex-first-party-probe")?)
+        .runner_management(false)
+        .workspace(std::env::temp_dir())
+        .openai(CodexHarness::new(openai).headless(true))
+        .durability(store)
+        .build()
+        .map_err(|error| format!("codex runtime build: {error}"))?;
+    let (agent, events) = runtime
+        .spawn()
+        .harness_model(ModelSelection::new(HarnessFamily::Codex, model))
+        .build()
+        .await
+        .map_err(|error| format!("spawn codex->{model}: {error}"))?;
+    drop(events);
+    let shown = match agent
+        .prompt(PromptRequest::new("Reply with exactly: OK"))
+        .await
+    {
+        Ok(turn) => match turn.result().await {
+            Ok(result) => result.final_message,
+            Err(error) => error.to_string(),
+        },
+        Err(error) => error.to_string(),
+    };
+    agent
+        .shutdown()
+        .await
+        .map_err(|error| format!("codex agent shutdown: {error}"))?;
+    runtime
+        .shutdown()
+        .await
+        .map_err(|error| format!("codex runtime shutdown: {error}"))?;
+    let calls = sender.captured();
+    if !calls.is_empty()
+        || !shown.contains(model)
+        || !shown.contains("api.openai.com")
+        || !shown.contains("ANTHROPIC_API_KEY")
+    {
+        return Err(format!(
+            "Codex harness on api.openai.com sent {model} to the transport instead of refusing it: calls={:?} outcome={shown:?}",
+            calls
+                .iter()
+                .map(|call| call.endpoint.as_str())
+                .collect::<Vec<_>>()
+        ));
+    }
+    digest = fnv(digest, shown.as_bytes());
+    Ok(digest)
+}
+
+async fn check_codex_anthropic_headless_refusal_recovery(
+    seed: u64,
+    clock: &Arc<Clock>,
+) -> Result<u64, String> {
+    let model = "claude-opus-5-5";
+    let parsed: Model = model
+        .parse()
+        .map_err(|error| format!("parse model {model}: {error}"))?;
+    let refusal_start = serde_json::json!({
+        "type": "message_start",
+        "message": {
+            "id": format!("msg_ref_{seed}"),
+            "type": "message",
+            "role": "assistant",
+            "model": model,
+            "content": [],
+            "stop_reason": serde_json::Value::Null,
+            "usage": {"input_tokens": 10, "output_tokens": 0}
+        }
+    });
+    let refusal_delta = serde_json::json!({
+        "type": "message_delta",
+        "delta": {"stop_reason": "refusal", "stop_sequence": serde_json::Value::Null},
+        "usage": {"output_tokens": 2}
+    });
+    let refusal_sse = format!(
+        "event: message_start\ndata: {refusal_start}\n\nevent: message_delta\ndata: {refusal_delta}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+    );
+    let recovered_reply = format!("recovered-after-refusal-{seed}");
+    let sender = Arc::new(ScriptedCodexSender::new(vec![
+        refusal_sse,
+        make_anthropic_final_sse(model, &recovered_reply),
+    ]));
+    let openai = OpenAi::builder(OpenAiAuth::api_key("sk-sim-anth"))
+        .api_base_url("https://api.anthropic.com/v1")
+        .transport(ResponsesTransport::Https)
+        .host_transport(ScriptedCodexHostTransport(Arc::clone(&sender)))
+        .model(parsed)
+        .thinking(Thinking::Max)
+        .build()
+        .map_err(|error| format!("openai client: {error}"))?;
+    let store = nanocode::session_store(SimSql::open(seed.wrapping_add(59), clock).store())
+        .map_err(|error| format!("session store: {error}"))?;
+    let runtime = Nanocode::builder()
+        .tools(build_probe_tools("codex-refusal-probe")?)
+        .runner_management(false)
+        .thinking(Thinking::Max)
+        .workspace(std::env::temp_dir())
+        .openai(
+            CodexHarness::new(openai)
+                .headless(true)
+                .direct_tools_for(|_| true),
+        )
+        .durability(store)
+        .build()
+        .map_err(|error| format!("codex runtime build: {error}"))?;
+    let (agent, events) = runtime
+        .spawn()
+        .harness_model(ModelSelection::new(HarnessFamily::Codex, model))
+        .build()
+        .await
+        .map_err(|error| format!("spawn codex refusal agent: {error}"))?;
+    drop(events);
+    let turn = agent
+        .prompt(PromptRequest::new("Analyze binary in sandbox"))
+        .await
+        .map_err(|error| format!("prompt refusal agent: {error}"))?;
+    let result = turn.result().await.map_err(|error| {
+        format!("headless codex failed to recover from Anthropic refusal: {error}")
+    })?;
+    agent
+        .shutdown()
+        .await
+        .map_err(|error| format!("codex refusal agent shutdown: {error}"))?;
+    runtime
+        .shutdown()
+        .await
+        .map_err(|error| format!("codex refusal runtime shutdown: {error}"))?;
+    if result.final_message != recovered_reply {
+        return Err(format!(
+            "headless codex refusal recovery expected {recovered_reply:?}, got {:?}",
+            result.final_message
+        ));
+    }
+    let calls = sender.captured();
+    if calls.len() != 2 {
+        return Err(format!(
+            "headless codex refusal recovery expected 2 model calls, got {}",
+            calls.len()
+        ));
+    }
+    let second_body = calls[1].body.to_string();
+    if !second_body.contains("authorized") {
+        return Err(format!(
+            "second model call after refusal did not carry refusal recovery notice: {second_body}"
+        ));
+    }
+    let mut digest = 0xcbf29ce484222325_u64;
+    digest = fnv(digest, result.final_message.as_bytes());
+    Ok(digest)
 }
 
 async fn run_codex_anthropic_e2e_one(
@@ -2291,7 +2721,7 @@ async fn run_codex_anthropic_e2e_one(
         let parsed = parsed_model.clone();
         async move {
             let openai = OpenAi::builder(OpenAiAuth::api_key("sk-sim-anth"))
-                .api_base_url("https://api.openai.com/v1")
+                .api_base_url("https://api.anthropic.com/v1")
                 .transport(ResponsesTransport::Https)
                 .host_transport(ScriptedCodexHostTransport(sender))
                 .model(parsed)
@@ -2515,6 +2945,16 @@ fn run_checks(
     seed: u64,
     mutation: CrossProviderParityMutation,
 ) -> Result<(u64, CrossProviderParityStats), String> {
+    claude_client_sim::mutate(mutation.claude_client_rule());
+    let checked = run_checks_mutated(seed, mutation);
+    claude_client_sim::mutate(ClaudeClientRule::None);
+    checked
+}
+
+fn run_checks_mutated(
+    seed: u64,
+    mutation: CrossProviderParityMutation,
+) -> Result<(u64, CrossProviderParityStats), String> {
     let clock = Clock::new();
     host::entered(seed, &clock, || {
         let mut stats = CrossProviderParityStats::default();
@@ -2536,6 +2976,10 @@ fn run_checks(
                 let (d1, c_stream) = check_claude_openai_streams(seed, mutation).await?;
                 inner_digest = fnv(inner_digest, &d1.to_le_bytes());
 
+                let (d_refused, c_refused) =
+                    check_claude_openai_first_party_refused(seed, &clock).await?;
+                inner_digest = fnv(inner_digest, &d_refused.to_le_bytes());
+
                 let d2 = run_claude_openai_e2e_one(seed, &clock, "gpt-6.2-astra", true).await?;
                 let d3 = run_claude_openai_e2e_one(seed, &clock, "gpt-6.2-sol", false).await?;
                 inner_digest = fnv(inner_digest, &d2.to_le_bytes());
@@ -2549,18 +2993,22 @@ fn run_checks(
                     run_codex_anthropic_e2e_one(seed, &clock, "claude-opus-5-5", false).await?;
                 inner_digest = fnv(inner_digest, &d5.to_le_bytes());
                 inner_digest = fnv(inner_digest, &d6.to_le_bytes());
+                let d8 = check_codex_anthropic_first_party_refused(seed, &clock, mutation).await?;
+                inner_digest = fnv(inner_digest, &d8.to_le_bytes());
+                let d9 = check_codex_anthropic_headless_refusal_recovery(seed, &clock).await?;
+                inner_digest = fnv(inner_digest, &d9.to_le_bytes());
 
                 let d7 = check_pi_pinned_hand_adapter_and_breaker(seed, &clock).await?;
                 inner_digest = fnv(inner_digest, &d7.to_le_bytes());
 
-                Ok::<_, String>((inner_digest, c_stream, 2, x_stream, 2))
+                Ok::<_, String>((inner_digest, c_stream, c_refused, x_stream, 2))
             }
             .await;
             async_result.replace(Some(outcome));
         });
         let ended = executor.run(vec![task], Some(clock.now_ns() + RUN_LIMIT_NS));
         while !host::spawned().is_empty() {}
-        let (async_digest, c_stream, c_e2e, x_stream, x_e2e) =
+        let (async_digest, c_stream, c_refused, x_stream, x_e2e) =
             async_result.into_inner().ok_or_else(|| {
                 format!("cross_provider_parity async task did not finish: ended={ended:?}")
             })??;
@@ -2571,7 +3019,8 @@ fn run_checks(
         }
 
         stats.claude_openai_stream += c_stream;
-        stats.claude_openai_e2e += c_e2e;
+        stats.claude_openai_e2e += 2;
+        stats.claude_openai_refused += c_refused;
         stats.codex_anthropic_stream += x_stream;
         stats.codex_anthropic_e2e += x_e2e;
         digest = fnv(digest, &async_digest.to_le_bytes());

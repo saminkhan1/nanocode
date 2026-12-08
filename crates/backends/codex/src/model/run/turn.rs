@@ -143,6 +143,7 @@ impl ModelRun {
                 self.model,
                 &self.config,
             ),
+            false,
         )
         .await?;
         session.conversation.commit_tail();
@@ -1014,6 +1015,7 @@ impl ModelRun {
                     &session.conversation,
                     &session.factory,
                     admitted,
+                    &mut refusal_nudged,
                 )
                 .await
             {

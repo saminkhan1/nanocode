@@ -46,6 +46,7 @@ pub trait TurnFacts: Send + Sync + 'static {
     fn running<'a>(&'a self, _turn: &'a str) -> HostFuture<'a, Result<bool, StoreError>> {
         Box::pin(async { Ok(false) })
     }
+    fn started(&self, _turn: &str) {}
     fn closed(&self, _turn: &str) {}
 }
 
@@ -72,6 +73,10 @@ impl TurnFacts for GateFactBridge {
 
     fn running<'a>(&'a self, turn: &'a str) -> HostFuture<'a, Result<bool, StoreError>> {
         Box::pin(async move { Ok(self.0.acked_open(turn)) })
+    }
+
+    fn started(&self, turn: &str) {
+        self.0.note_running(turn);
     }
 
     fn closed(&self, turn: &str) {
@@ -405,6 +410,7 @@ impl State {
         if self.store.seen(prompt_id(&submission.request_id)).await? {
             if self.store.running(&submission.request_id).await? {
                 record.state = TurnState::Running;
+                self.store.started(&submission.request_id);
                 self.turns.push(record.clone());
             } else {
                 record.state = TurnState::Completed;
@@ -483,14 +489,6 @@ impl State {
         )))))
     }
 
-    fn adopted(&mut self, request_id: &str) {
-        if let Some(index) = self.position(request_id)
-            && self.turns[index].state == TurnState::Queued
-        {
-            self.turns[index].state = TurnState::Running;
-        }
-    }
-
     async fn started(&mut self, request_id: &str) -> Result<Option<Started>, StoreError> {
         let Some(index) = self.position(request_id) else {
             return Ok(None);
@@ -517,6 +515,7 @@ impl State {
             self.store.put(fact).await?;
         }
         let seq = self.next();
+        self.store.started(request_id);
         let record = &mut self.turns[index];
         record.state = TurnState::Running;
         record.note = None;
@@ -717,6 +716,9 @@ impl GateLog {
     pub async fn new_sync_durable(facts: Arc<GateFactLog>, session_id: &str) -> Result<Self, StoreError> {
         let (turns, seq) = rebuilt(facts.turn_index().await?)?;
         let store: Arc<dyn TurnFacts> = Arc::new(GateFactBridge(Arc::clone(&facts)));
+        for turn in turns.iter().filter(|turn| turn.state == TurnState::Running) {
+            store.started(&turn.request_id);
+        }
         let state = State {
             store,
             turns,
@@ -744,8 +746,12 @@ impl GateLog {
                 } else {
                     rebuilt(self.facts.turn_index().await?)?
                 };
+                let store: Arc<dyn TurnFacts> = Arc::new(GateFactBridge(Arc::clone(&self.facts)));
+                for turn in turns.iter().filter(|turn| turn.state == TurnState::Running) {
+                    store.started(&turn.request_id);
+                }
                 let state = State {
-                    store: Arc::new(GateFactBridge(Arc::clone(&self.facts))),
+                    store,
                     turns,
                     seq,
                     edits: HashMap::new(),
@@ -866,18 +872,6 @@ impl GateLog {
             .run(move |state| Box::pin(async move { state.submitted(&submission).await }))
             .await
             .map_err(stopped)?
-    }
-
-    pub async fn adopt(&self, request_id: &str) -> Result<(), StoreError> {
-        if self.mode == LogMode::Sync {
-            let id = request_id.to_owned();
-            return self.with_sync(|state| { state.adopted(&id); Ok(()) }).await;
-        }
-        let id = request_id.to_owned();
-        self.state().await?
-            .run(move |state| Box::pin(async move { state.adopted(&id) }))
-            .await
-            .map_err(stopped)
     }
 
     pub async fn interrupted(&self, request_id: &str, note: &str) -> Result<(), StoreError> {
@@ -1757,6 +1751,7 @@ fn derive_events(
             call_id,
             tool,
             target,
+            ..
         }) => {
             let used = match target {
                 IntentTarget::ToolUse(used) => arguments(paging, extract, call_id, used.model_out),
@@ -2648,7 +2643,10 @@ impl DurableTurns for GateTurns {
         let log = Arc::clone(&self.log);
         Box::pin(async move {
             if started {
-                return log.adopt(&request_id).await.map_err(turn_error);
+                return TurnLog::start_unacked(&*log, &request_id)
+                    .await
+                    .map(drop)
+                    .map_err(turn_error);
             }
             let fields = Map::from_iter([("steered".to_owned(), Json::Bool(true))]);
             TurnLog::cancel(&*log, &request_id, &fields)

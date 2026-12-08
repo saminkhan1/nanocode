@@ -82,10 +82,11 @@ pub enum CellCallsMutation {
     ForceRemote10sYield,
     NestedSkipsAfter,
     KeepsRaw,
+    CellsUngated,
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::None,
         Self::CrossResults,
         Self::RootRecoveryUnbound,
@@ -104,6 +105,7 @@ impl CellCallsMutation {
         Self::ForceRemote10sYield,
         Self::NestedSkipsAfter,
         Self::KeepsRaw,
+        Self::CellsUngated,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -132,6 +134,7 @@ impl CellCallsMutation {
             Self::ForceRemote10sYield => "force_remote_10s_yield",
             Self::NestedSkipsAfter => "nested_skips_after",
             Self::KeepsRaw => "keeps_raw",
+            Self::CellsUngated => "cells_ungated",
         }
     }
 
@@ -2052,7 +2055,9 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
     };
     let lazy = {
         let clock = Clock::new();
-        crate::host::entered(seed, &clock, || lazy::lazy_gate(seed, &clock))
+        crate::host::entered(seed, &clock, || {
+            lazy::lazy_gate(seed, &clock, mutation == CellCallsMutation::CellsUngated)
+        })
     };
     let remote_yield = {
         let clock = Clock::new();

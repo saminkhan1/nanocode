@@ -52,6 +52,8 @@ pub struct Compaction {
     turn: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     call: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    placed_steers: Vec<String>,
 }
 
 impl Compaction {
@@ -59,12 +61,14 @@ impl Compaction {
         requests: Vec<String>,
         settings: (ModelSelection, Thinking),
         (turn, call): (Option<String>, Option<u32>),
+        placed_steers: Vec<String>,
     ) -> Self {
         Self {
             requests,
             settings: Some(settings),
             turn,
             call,
+            placed_steers,
         }
     }
 }
@@ -380,15 +384,7 @@ impl DurableFold for AntigravityFold {
     }
 
     fn request(&self) -> Result<Vec<u8>, FoldError> {
-        let gemini = self
-            .settings
-            .as_ref()
-            .is_none_or(|(model, _)| crate::profile::Profile::for_model(model.as_str()).gemini);
-        let contents = match gemini {
-            true => crate::clearing::clear_borrowed(&self.contents, None),
-            false => std::borrow::Cow::Borrowed(self.contents.as_slice()),
-        };
-        serde_json::to_vec(&*contents).map_err(|error| FoldError::Encode(error.to_string()))
+        serde_json::to_vec(&self.contents).map_err(|error| FoldError::Encode(error.to_string()))
     }
 }
 
@@ -407,6 +403,13 @@ impl AntigravityFold {
 
     pub(crate) fn open_turn(&self) -> Option<&str> {
         self.open.as_deref()
+    }
+
+    pub(crate) fn placed_steers(&self) -> Vec<String> {
+        self.steers
+            .iter()
+            .filter_map(|(id, steer)| steer.placed.then(|| id.clone()))
+            .collect()
     }
 
     pub(crate) fn answered_call(&self, turn: &str) -> Option<u32> {
@@ -727,8 +730,9 @@ impl AntigravityFold {
             self.answered = compaction.call.map(|call| (turn.clone(), call));
             self.open = Some(turn);
         }
-        for steer in self.steers.values_mut() {
-            if compaction.requests.contains(&steer.text) {
+        self.prompted = None;
+        for (id, steer) in &mut self.steers {
+            if compaction.placed_steers.contains(id) || compaction.requests.contains(&steer.text) {
                 steer.placed = true;
             }
         }

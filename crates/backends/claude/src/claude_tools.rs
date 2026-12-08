@@ -141,6 +141,7 @@ pub(super) fn install(
         .clone()
         .for_session(&handle.session_environment())
         .for_backend(handle.session_id(), "claude")
+        .headless_exec_description(mode.headless)
         .with_code_mode_policy(crate::code_mode_policy::claude_tool_policy());
     let runtime = Arc::new(ToolRuntime::new_with_tools(
         workspace.clone(),
@@ -708,7 +709,6 @@ fn catalog(
     cell_yield: Option<std::time::Duration>,
     watches: Option<Option<&Arc<Watches>>>,
 ) -> Result<ClaudeTools> {
-    let direct = watches.is_some();
     for definition in flatten(runtime.model_specs(session_id)) {
         let strict = match &definition {
             RuntimeDefinition::Function {
@@ -740,12 +740,6 @@ fn catalog(
                 ..
             } => {
                 let call = Call::Function(Arc::from(name.as_ref()));
-                let description = match direct && &*name == "Bash" {
-                    true => nanocode_backend_claude_tools::upstream::tool("Bash")
-                        .description
-                        .clone(),
-                    false => description,
-                };
                 (name, description, parameters, call)
             }
             RuntimeDefinition::ToolSearch {
@@ -767,6 +761,9 @@ fn catalog(
         };
         let tool_name = name.to_string();
         native.shared_tool_names.insert(tool_name.clone());
+        if matches!(call, Call::Exec) {
+            native.cells.insert(tool_name.clone());
+        }
         let definition = ToolDefinition {
             description,
             name: tool_name,

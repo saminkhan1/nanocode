@@ -26,6 +26,7 @@ use serde_json::{
 use crate::rng::{FNV_OFFSET, Rng, fnv};
 
 mod abandoned;
+mod compaction_root;
 mod cursor_tools;
 mod gates;
 mod media_compact;
@@ -134,10 +135,11 @@ pub enum BackendFactsMutation {
     RowsCopied,
     HarnessDeduplicated,
     CompactionUnrendered,
+    ExecNamedCell,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 73] = [
+    pub const ALL: [Self; 74] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -211,6 +213,7 @@ impl BackendFactsMutation {
         Self::RowsCopied,
         Self::HarnessDeduplicated,
         Self::CompactionUnrendered,
+        Self::ExecNamedCell,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -289,6 +292,7 @@ impl BackendFactsMutation {
             Self::RowsCopied => "rows_copied",
             Self::HarnessDeduplicated => "harness_deduplicated",
             Self::CompactionUnrendered => "compaction_unrendered",
+            Self::ExecNamedCell => "exec_named_cell",
         }
     }
 
@@ -860,6 +864,7 @@ impl<F: Family> World<F> {
                 model_out: round.model_out,
                 block,
             }),
+            cell: false,
         });
         self.round = Some(round);
         if !mutated(BackendFactsMutation::ResultWithoutIntent)
@@ -1387,6 +1392,7 @@ fn owned_mutation(mutation: BackendFactsMutation) {
             nanocode_gates::sim::Mutation::PendingTemplateUnread
         }
         BackendFactsMutation::TurnCostUnread => nanocode_gates::sim::Mutation::TurnCostUnread,
+        BackendFactsMutation::ExecNamedCell => nanocode_gates::sim::Mutation::ExecNamedCell,
         BackendFactsMutation::HarnessDeduplicated => {
             nanocode_gates::sim::Mutation::HarnessDeduplicated
         }
@@ -1415,6 +1421,7 @@ fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {
         let gated = gates::run(seed)?;
         let retried = retry::run(seed)?;
         let media = media_compact::run(seed)?;
+        let compacted_roots = compaction_root::run(seed)?;
         let standing = standing::run(seed)?;
         let resent = resend::run(seed)?;
         let indexed = turnindex::run(seed)?;
@@ -1429,6 +1436,7 @@ fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {
             gated.to_le_bytes(),
             retried.to_le_bytes(),
             media.to_le_bytes(),
+            compacted_roots.to_le_bytes(),
             standing.to_le_bytes(),
             resent.to_le_bytes(),
             indexed.to_le_bytes(),

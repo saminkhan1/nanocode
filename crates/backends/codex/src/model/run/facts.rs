@@ -260,6 +260,7 @@ pub(super) async fn fact_compaction(
     logical_turn: u64,
     settings: Option<Settings>,
     history: &RequestHistory,
+    pre_turn: bool,
 ) -> Result<()> {
     let Some(steps) = steps else {
         return Ok(());
@@ -271,7 +272,7 @@ pub(super) async fn fact_compaction(
     let compacting = facts
         .read({
             let turn = turn.clone();
-            move |fold| fold.compaction(logical_turn, &turn, settings)
+            move |fold| fold.compaction(logical_turn, &turn, settings, pre_turn)
         })
         .await?;
     facts
@@ -361,7 +362,12 @@ pub(super) async fn fact_model(
     facts.commit(fact).await.map(drop)
 }
 
-pub(super) async fn fact_intent(steps: &ExecutionSteps, call_id: &str, tool: &str) -> Result<()> {
+pub(super) async fn fact_intent(
+    steps: &ExecutionSteps,
+    call_id: &str,
+    tool: &str,
+    cell: bool,
+) -> Result<()> {
     let Some(facts) = steps.facts() else {
         return Ok(());
     };
@@ -388,6 +394,7 @@ pub(super) async fn fact_intent(steps: &ExecutionSteps, call_id: &str, tool: &st
         call_id: call_id.to_owned(),
         tool: tool.to_owned(),
         target: IntentTarget::ToolUse(block),
+        cell,
     });
     facts.commit(fact).await.map(drop)
 }

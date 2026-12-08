@@ -4,11 +4,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use nanocode_durability_core::{
-    Append, Base, BriefFilter, BriefState, Decision, Digest, EffectResult, Fact, FactLog, FactLogs,
-    FactSink, FoldError, Input, InputKind, Intent, IntentTarget, KnownSummary, ListedState,
-    ListedSummary, Marker, ModelOut, Outcome as FactOutcome, OwnedFact, OwnedState, OwnerId,
-    OwnerToken, Replay, Snapshot, StateStore, StateSummary, StoreError, StoreFuture, StoreRecord,
-    StoredFact, StoredState, SummaryFilter, TurnStatus, Value, Values, prompt_preview,
+    Append, Base, BriefFilter, BriefState, COMPLETION_REQUEST_PREFIX, Decision, Digest,
+    EffectResult, Fact, FactLog, FactLogs, FactSink, FoldError, Input, InputKind, Intent,
+    IntentTarget, KnownSummary, ListedState, ListedSummary, Marker, ModelOut,
+    Outcome as FactOutcome, OwnedFact, OwnedState, OwnerId, OwnerToken, Replay, Snapshot,
+    StateStore, StateSummary, StoreError, StoreFuture, StoreRecord, StoredFact, StoredState,
+    SummaryFilter, TurnStatus, Value, Values, prompt_preview,
 };
 use nanocode_gatelog::{
     Block, Call, Committed, Content, Cursor, Effect, GateStore, Hash, Key, LiveContext, Outcome,
@@ -374,6 +375,7 @@ fn inlined(fact: OwnedFact<Box<RawValue>>) -> StoredFact {
                     input: Value::Inline(input),
                 },
             },
+            cell: intent.cell,
         }),
         Fact::EffectResult(result) => Fact::EffectResult(EffectResult {
             call_id: result.call_id,
@@ -448,15 +450,15 @@ fn external(tools: &dyn Tools, tool: &str) -> bool {
     tools.effect(tool) == EffectClass::External
 }
 
-fn eager(tools: &dyn Tools, tool: &str) -> bool {
-    !(tool == EXEC && tools.gates_cells()) && external(tools, tool)
+fn eager<V>(tools: &dyn Tools, intent: &Intent<V>) -> bool {
+    let cell = intent.cell
+        || (crate::sim::mutated(crate::sim::Mutation::ExecNamedCell) && intent.tool == "exec");
+    !cell && external(tools, &intent.tool)
 }
-
-const EXEC: &str = "exec";
 
 fn gates(fact: &StoredFact, at_risk: bool, tools: &dyn Tools) -> bool {
     match fact {
-        Fact::Intent(intent) => eager(tools, &intent.tool),
+        Fact::Intent(intent) => eager(tools, intent),
         Fact::Marker(Marker::Status { status, .. }) => {
             matches!(status, TurnStatus::Finished { .. })
                 && !crate::sim::mutated(crate::sim::Mutation::ReplyBeforeGate)
@@ -630,6 +632,7 @@ impl GateSession {
                         input: resolve(input)?,
                     },
                 },
+                cell: intent.cell,
             }),
             Fact::EffectResult(result) => {
                 Fact::EffectResult(nanocode_durability_core::EffectResult {
@@ -688,7 +691,7 @@ impl GateSession {
                 )
                 .await?;
             }
-            Fact::Intent(intent) if eager(tools, &intent.tool) => {
+            Fact::Intent(intent) if eager(tools, &intent) => {
                 let id = match &intent.target {
                     IntentTarget::ToolUse(_) => intent.call_id.as_str(),
                     IntentTarget::Nested { parent, .. } => parent.as_str(),
@@ -785,6 +788,7 @@ impl GateSession {
         extract: &dyn Extract,
         tools: &dyn Tools,
         keys: &AtomMap<String, Key>,
+        running: &HashSet<String>,
     ) -> Result<Option<Committed>, GatesError> {
         let buffered: Vec<&StoredFact> = self
             .log
@@ -796,7 +800,25 @@ impl GateSession {
             || buffered
                 .iter()
                 .any(|fact| matches!(fact, Fact::EffectResult(_)));
-        if !buffered.is_empty() && round {
+        let woken = self.facts.turn.is_empty()
+            && buffered
+                .iter()
+                .find_map(|fact| match fact {
+                    Fact::Input(input)
+                        if input.kind == InputKind::Prompt
+                            && input.turn.starts_with(COMPLETION_REQUEST_PREFIX) =>
+                    {
+                        Some(input.turn.as_str())
+                    }
+                    _ => None,
+                })
+                .is_some_and(|wake| {
+                    running.iter().all(|turn| turn == wake)
+                        && buffered
+                            .iter()
+                            .all(|fact| !matches!(fact, Fact::Input(input) if input.turn != wake))
+                });
+        if !buffered.is_empty() && (round || woken) {
             self.drain(extract, tools, keys).await?;
             let committed = self.ack().await?;
             assert!(
@@ -1733,6 +1755,7 @@ pub struct GateFactLog {
     bound: std::sync::OnceLock<Arc<dyn Extract>>,
     pins: bool,
     acked: Atom<HashSet<String>>,
+    running: Atom<HashSet<String>>,
 }
 
 impl GateFactLog {
@@ -1742,9 +1765,18 @@ impl GateFactLog {
         }
     }
 
+    pub fn note_running(&self, turn: &str) {
+        if !self.running.read(|running| running.contains(turn)) {
+            self.running.update(|running| running.insert(turn.to_owned()));
+        }
+    }
+
     pub fn note_closed(&self, turn: &str) {
         if self.acked.read(|acked| acked.contains(turn)) {
             self.acked.update(|acked| acked.remove(turn));
+        }
+        if self.running.read(|running| running.contains(turn)) {
+            self.running.update(|running| running.remove(turn));
         }
     }
 
@@ -1767,6 +1799,7 @@ impl GateFactLog {
             bound: std::sync::OnceLock::new(),
             pins: false,
             acked: Atom::new(HashSet::new()),
+            running: Atom::new(HashSet::new()),
         }
     }
 
@@ -1798,6 +1831,7 @@ impl GateFactLog {
             self.extract(),
             Arc::clone(&self.config.tools),
             Arc::clone(&self.keys),
+            self.running.read(Clone::clone),
         )
         .await
         .map(drop)

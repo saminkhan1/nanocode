@@ -129,7 +129,7 @@ impl GateTask {
     }
 
     pub async fn tool_uses(&self, extract: Arc<dyn Extract>) -> Result<(), GatesError> {
-        owned!(self, |session| session.tool_uses(&*extract))
+        owned!(self, |session| session.tool_uses(&*extract).await)
     }
 
     pub async fn ack(&self) -> Result<Option<Committed>, GatesError> {
@@ -219,9 +219,10 @@ impl GateTask {
         extract: Arc<dyn Extract>,
         tools: Arc<dyn Tools>,
         keys: Arc<AtomMap<String, Key>>,
+        running: std::collections::HashSet<String>,
     ) -> Result<Option<Committed>, GatesError> {
         owned!(self, |session| session
-            .pinned(&*extract, &*tools, &keys)
+            .pinned(&*extract, &*tools, &keys, &running)
             .await)
     }
 
