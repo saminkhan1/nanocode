@@ -62,31 +62,39 @@ impl Install {
     /// dirs (on Windows) and `SEARCH`. Every candidate is absolute, so the file
     /// checked is the file spawned and the working directory is never searched.
     pub fn installed() -> Option<Self> {
+        Self::installed_with(cfg!(windows), SEARCH, |name| std::env::var_os(name))
+    }
+
+    fn installed_with(
+        windows: bool,
+        search: &[&str],
+        env: impl Fn(&str) -> Option<OsString>,
+    ) -> Option<Self> {
         let var = |name| {
-            std::env::var_os(name)
+            env(name)
                 .map(PathBuf::from)
                 .filter(|path| path.is_absolute())
         };
         let binary = format!("cua-driver{}", std::env::consts::EXE_SUFFIX);
-        let paths = std::env::var_os("PATH").unwrap_or_default();
+        let paths = env("PATH").unwrap_or_default();
         let on_path = std::env::split_paths(&paths)
             .filter(|dir| dir.is_absolute())
             .map(|dir| dir.join(&binary));
         let home = var("HOME");
-        let searched = SEARCH.iter().filter_map(|path| match Path::new(path) {
+        let searched = search.iter().filter_map(|path| match Path::new(path) {
             path if path.is_absolute() => Some(path.to_path_buf()),
             path => home.as_ref().map(|home| home.join(path)),
         });
-        let windows = WINDOWS_SEARCH
+        let installers = WINDOWS_SEARCH
             .iter()
-            .filter(|_| cfg!(windows))
+            .filter(|_| windows)
             .filter_map(|(base, path)| {
                 var(base).map(|base| path.iter().fold(base, |dir, part| dir.join(part)))
             });
         var("CUA_DRIVER_PATH")
             .into_iter()
             .chain(on_path)
-            .chain(windows)
+            .chain(installers)
             .chain(searched)
             .find(|path| executable(path))
             .map(|path| Self::new(path, false))
@@ -1103,5 +1111,119 @@ impl Driver {
             result?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, ffi::OsString, path::Path};
+
+    use super::Install;
+
+    fn driver(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    struct Root(std::path::PathBuf);
+    impl Root {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("cua-installed-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir.canonicalize().unwrap())
+        }
+    }
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// `path` spelled relative to the working directory, so a check that accepted
+    /// relative dirs would reach the fixture through it.
+    fn relative(path: &std::path::Path) -> String {
+        let cwd = std::env::current_dir().unwrap();
+        let up = "../".repeat(cwd.components().count() - 1);
+        format!("{up}{}", path.strip_prefix("/").unwrap_or(path).display())
+    }
+
+    fn found(windows: bool, search: &[&str], env: &[(&str, &str)]) -> Option<std::path::PathBuf> {
+        let env: HashMap<String, OsString> = env
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), OsString::from(v)))
+            .collect();
+        Install::installed_with(windows, search, |name| env.get(name).cloned()).map(|i| i.path)
+    }
+
+    #[test]
+    fn home_relative_entries_need_an_absolute_home() {
+        let root = Root::new("home");
+        let root = &root.0;
+        let home = root.join("home");
+        driver(&home.join(".local/bin/cua-driver"));
+        let search = &[".local/bin/cua-driver"];
+        let home_s = home.to_str().unwrap();
+        assert_eq!(
+            found(false, search, &[("HOME", home_s)]),
+            Some(home.join(".local/bin/cua-driver"))
+        );
+        // A relative or empty HOME is never joined, so the working directory is never searched.
+        let rel = relative(&home);
+        assert!(
+            std::path::Path::new(&rel)
+                .join(".local/bin/cua-driver")
+                .is_file()
+        );
+        for bad in ["", rel.as_str()] {
+            assert_eq!(found(false, search, &[("HOME", bad)]), None, "HOME={bad:?}");
+        }
+        // Without HOME, absolute entries are still searched.
+        let absolute = root.join("abs/cua-driver");
+        driver(&absolute);
+        let absolute_s = absolute.to_str().unwrap();
+        assert_eq!(
+            found(false, &[".local/bin/cua-driver", absolute_s], &[]),
+            Some(absolute)
+        );
+    }
+
+    #[test]
+    fn windows_installs_prefer_localappdata_and_need_absolute_dirs() {
+        let root = Root::new("windows");
+        let root = &root.0;
+        let local = root.join("local");
+        let profile = root.join("profile");
+        let local_driver = local.join("Programs/Cua/cua-driver/bin/cua-driver.exe");
+        let profile_driver = profile.join(".cua-driver/packages/current/cua-driver.exe");
+        driver(&local_driver);
+        driver(&profile_driver);
+        let (local_s, profile_s) = (local.to_str().unwrap(), profile.to_str().unwrap());
+        let both = [("LOCALAPPDATA", local_s), ("USERPROFILE", profile_s)];
+        assert_eq!(found(true, &[], &both), Some(local_driver));
+        assert_eq!(
+            found(true, &[], &[("USERPROFILE", profile_s)]),
+            Some(profile_driver)
+        );
+        assert_eq!(found(false, &[], &both), None, "only on Windows");
+        let (rel_local, rel_profile) = (relative(&local), relative(&profile));
+        assert_eq!(
+            found(true, &[], &[("LOCALAPPDATA", ""), ("USERPROFILE", "")]),
+            None
+        );
+        assert_eq!(
+            found(
+                true,
+                &[],
+                &[("LOCALAPPDATA", &rel_local), ("USERPROFILE", &rel_profile)]
+            ),
+            None
+        );
     }
 }

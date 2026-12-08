@@ -46,6 +46,6 @@ result_large_err = "allow"
 name = "driver_install"
 
 [lib]
-test = false
+test = true
 doctest = false
 bench = false
