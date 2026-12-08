@@ -349,6 +349,22 @@ pub trait GateStore: MaybeSend + MaybeSync {
         self.put_record(session, body)
     }
 
+    /// Writes a session record only if it still holds `expected` (`None`: no
+    /// record yet), comparing and writing in one step, and returns whether it
+    /// wrote. Stores that cannot do both at once refuse.
+    fn swap_record<'a>(
+        &'a self,
+        _session: &'a Session,
+        _expected: Option<&'a [u8]>,
+        _body: &'a [u8],
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async {
+            Err(StoreError::Backend(
+                "this gate store cannot swap a session record".to_owned(),
+            ))
+        })
+    }
+
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
         Box::pin(async { Err(unkept()) })
     }
@@ -782,6 +798,15 @@ impl<S: GateStore> GateStore for NotifyingGates<S> {
         body: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         self.inner.put_record(session, body)
+    }
+
+    fn swap_record<'a>(
+        &'a self,
+        session: &'a Session,
+        expected: Option<&'a [u8]>,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        self.inner.swap_record(session, expected, body)
     }
 
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {

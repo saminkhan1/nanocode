@@ -405,6 +405,27 @@ fn gate_holds_follow_the_hold_state_machine_across_restarts() {
 }
 
 #[test]
+fn re_holding_a_waiting_call_keeps_it_and_another_call_is_taken() {
+    run(async {
+        let holds = boot(&memory()).await;
+        stage(&holds, "k", "c", &json!({ "v": 1 }), &card(1))
+            .await
+            .unwrap();
+        stage(&holds, "k", "c", &json!({ "v": 1 }), &card(2))
+            .await
+            .expect("re-holding the same waiting call is idempotent");
+        let Some(Hold::Waiting { card: kept, .. }) = holds.held("k") else {
+            panic!("the first hold still waits");
+        };
+        assert_eq!(kept.get(), raw(&card(1)).get(), "the first card is kept");
+        assert!(matches!(
+            stage(&holds, "k", "other", &json!({}), &card(1)).await,
+            Err(LedgerError::Hold(HoldError::Taken { .. }))
+        ));
+    });
+}
+
+#[test]
 fn a_denied_hold_settles_and_never_runs() {
     run(async {
         let holds = boot(&memory()).await;
@@ -562,8 +583,10 @@ fn two_answered_holds_sharing_a_call_id_fail_closed_only_while_both_are_unclaime
     });
 }
 
+/// A record changed under a live process (row 356): the answer read against the old hold never runs, and the
+/// changed hold is what the next read sees, so a caller's held-hash check catches it.
 #[test]
-fn resolve_runs_the_held_input_even_if_the_stored_record_changes() {
+fn an_answer_never_runs_a_hold_changed_after_it_was_read() {
     run(async {
         let store = memory();
         let holds = boot(&store).await;
@@ -580,35 +603,106 @@ fn resolve_runs_the_held_input_even_if_the_stored_record_changes() {
             )
             .await
             .unwrap();
-        let Resumption::Run { input, .. } = holds.resolve("k", Answer::Approved).await.unwrap()
-        else {
-            panic!("expected Run");
+        assert!(matches!(
+            holds.resolve("k", Answer::Approved).await,
+            Err(LedgerError::Journal(_))
+        ));
+        assert!(holds.running("c").await.is_none(), "nothing runs");
+        let Some(Hold::Waiting { input, .. }) = holds.held("k") else {
+            panic!("the hold still waits");
         };
-        assert_eq!(input.get(), r#"{"v":"held"}"#);
+        assert_eq!(
+            input.get(),
+            r#"{"v":"tampered"}"#,
+            "the next read sees the change"
+        );
+    });
+}
+
+fn sqlite_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "gate-holds-{name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+async fn sqlite(path: &std::path::Path) -> SharedGates {
+    Arc::new(
+        nanocode_store_sqlite::open(path, nanocode_store_sqlite::Synchronous::Full)
+            .await
+            .unwrap(),
+    )
+}
+
+/// Two processes on one gates.sqlite, both alive. The sole-writer store does not fence the earlier one's claim, so
+/// the record swap is what keeps two answers sent to both from both running.
+#[test]
+fn two_live_processes_on_one_sqlite_store_run_an_answer_once() {
+    run(async {
+        let dir = sqlite_dir("two");
+        let path = dir.join("gates.sqlite");
+        let first = Arc::new(boot(&sqlite(&path).await).await);
+        stage(&first, "k", "c", &json!({}), &card(1)).await.unwrap();
+        let second = Arc::new(boot(&sqlite(&path).await).await);
+        let answers: Vec<_> = (0..8)
+            .map(|i| {
+                let holds = Arc::clone(if i % 2 == 0 { &first } else { &second });
+                nanocode_executor::spawn(async move { holds.resolve("k", Answer::Approved).await })
+            })
+            .collect();
+        let mut runs = 0;
+        for answer in answers {
+            match answer.await.expect("task") {
+                Ok(Resumption::Run { .. }) => runs += 1,
+                Err(LedgerError::Journal(_) | LedgerError::Hold(HoldError::Answered { .. })) => {}
+                other => panic!("unexpected resolve outcome: {other:?}"),
+            }
+        }
+        assert_eq!(runs, 1, "one answer runs");
+        let runnable = usize::from(first.running("c").await.is_some())
+            + usize::from(second.running("c").await.is_some());
+        assert_eq!(runnable, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+/// A process that opened before another one's writes never writes its stale view back over them.
+#[test]
+fn a_stale_process_never_overwrites_another_ones_holds() {
+    run(async {
+        let dir = sqlite_dir("stale");
+        let path = dir.join("gates.sqlite");
+        let a = boot(&sqlite(&path).await).await;
+        stage(&a, "k1", "c1", &json!({}), &card(1)).await.unwrap();
+        let b = boot(&sqlite(&path).await).await;
+        a.resolve("k1", Answer::Approved).await.unwrap();
+        a.release("k1").await.unwrap();
+        assert!(matches!(
+            stage(&b, "k2", "c2", &json!({}), &card(1)).await,
+            Err(LedgerError::Journal(_))
+        ));
+        stage(&b, "k2", "c2", &json!({}), &card(1))
+            .await
+            .expect("the stale process reloads and then writes");
+        let reopened = boot(&sqlite(&path).await).await;
+        assert!(matches!(reopened.held("k1"), Some(Hold::Settled { .. })));
+        assert!(matches!(reopened.held("k2"), Some(Hold::Waiting { .. })));
+        let _ = std::fs::remove_dir_all(&dir);
     });
 }
 
 #[test]
 fn holds_survive_a_restart_on_sqlite() {
     run(async {
-        let dir: PathBuf = std::env::temp_dir().join(format!(
-            "gate-holds-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = sqlite_dir("restart");
         let path = dir.join("gates.sqlite");
-        let open = || async {
-            let gates: SharedGates = Arc::new(
-                nanocode_store_sqlite::open(&path, nanocode_store_sqlite::Synchronous::Full)
-                    .await
-                    .unwrap(),
-            );
-            gates
-        };
+        let open = || sqlite(&path);
         {
             let holds = boot(&open().await).await;
             stage(&holds, "k", "c", &json!({ "v": 1 }), &card(1))
