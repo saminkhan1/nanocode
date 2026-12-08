@@ -344,7 +344,10 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
     #[must_use]
     pub fn working_directory_resolver<F>(mut self, resolve: F) -> Self
     where
-        F: Fn(&str) -> Result<Option<PathBuf>> + Send + Sync + 'static,
+        F: Fn(&nanocode_tool_host::SessionEnvironment) -> Result<Option<PathBuf>>
+            + Send
+            + Sync
+            + 'static,
     {
         self.data.working_directory = Some(Arc::new(resolve));
         self
@@ -1037,7 +1040,7 @@ impl RuntimeBackend for Registered {
         let backend = self.0.clone();
         Box::pin(async move {
             let RuntimeRequest {
-                request: spec,
+                request: mut spec,
                 settings,
                 defaults,
                 workspace,
@@ -1059,13 +1062,33 @@ impl RuntimeBackend for Registered {
             let session_id = spec
                 .durable_state
                 .as_ref()
-                .map(|state| state.state_id())
-                .or_else(|| spec.checkpoint.as_ref().map(SessionCheckpoint::session_id))
-                .or(spec.options.session_id.as_deref());
-            let workspace = session_id
-                .map(|id| spec.spawn_factory.working_directory(id))
-                .transpose()?
-                .flatten()
+                .map(|state| state.state_id().to_owned())
+                .or_else(|| {
+                    spec.checkpoint
+                        .as_ref()
+                        .map(|checkpoint| checkpoint.session_id().to_owned())
+                })
+                .or_else(|| spec.options.session_id.clone())
+                .unwrap_or_else(|| {
+                    let issued = nanocode_platform::uuid_v7().to_string();
+                    spec.options.session_id = Some(issued.clone());
+                    issued
+                });
+            let lineage = spec
+                .durable_state
+                .as_ref()
+                .and_then(|state| state.known_record())
+                .map(|record| record.lineage.clone())
+                .or_else(|| {
+                    spec.checkpoint
+                        .as_ref()
+                        .map(|checkpoint| checkpoint.lineage().clone())
+                })
+                .or_else(|| spec.parent.as_ref().map(AgentHandle::child_lineage))
+                .unwrap_or_else(|| crate::Lineage::root(session_id.clone()));
+            let workspace = spec
+                .spawn_factory
+                .working_directory(&lineage.environment(&session_id))?
                 .map_or(workspace, Arc::from);
             let request = crate::BackendRequest {
                 tools,

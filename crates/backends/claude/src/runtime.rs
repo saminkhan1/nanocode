@@ -278,7 +278,7 @@ impl RuntimeBackend for ClaudeHarness {
                 .map(|state| state.shared_store());
             builder = builder.tools_factory(move |handle| {
                 let root = placement
-                    .working_directory(handle.session_id())?
+                    .working_directory(&handle.session_environment())?
                     .unwrap_or_else(|| root.clone());
                 let selected = tools
                     .as_ref()
@@ -337,6 +337,9 @@ impl RuntimeBackend for ClaudeHarness {
             });
             builder = builder
                 .code_only(!direct && !mixed && (cfg!(not(target_family = "wasm")) || remote));
+            if let Some(parent) = &spec.parent {
+                builder = builder.lineage(parent.child_lineage());
+            }
             if let Some(checkpoint) = spec.checkpoint {
                 builder = builder.resume(checkpoint)?;
             }

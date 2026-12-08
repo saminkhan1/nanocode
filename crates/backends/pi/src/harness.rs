@@ -14,7 +14,7 @@ use nanocode_agent_config::configuration::{
 };
 use nanocode_agent_core::{
     Agent, AgentHandle, BackendId, ForkRequest, HarnessFamily, Lineage, ModelSelection,
-    NanocodeError, Origin, Result, SpawnOptions, Thinking,
+    NanocodeError, Result, SpawnOptions, Thinking,
     backend::{AgentFactory, BackendFuture, BackendRuntime},
     events::AgentEvents,
 };
@@ -328,9 +328,22 @@ impl RuntimeBackend for PiHarness {
                 .or_else(|| spec.options.session_id.clone())
                 .unwrap_or_else(|| format!("pi-{}", nanocode_platform::uuid_v4()));
 
+            let lineage = spec
+                .durable_state
+                .as_ref()
+                .and_then(|state| state.known_record())
+                .map(|record| record.lineage.clone())
+                .or_else(|| {
+                    spec.checkpoint
+                        .as_ref()
+                        .map(|checkpoint| checkpoint.lineage().clone())
+                })
+                .or_else(|| spec.parent.as_ref().map(AgentHandle::child_lineage))
+                .unwrap_or_else(|| Lineage::root(session_id.clone()));
+
             let workspace = spec
                 .spawn_factory
-                .working_directory(&session_id)?
+                .working_directory(&lineage.environment(&session_id))?
                 .map_or(workspace, Arc::from);
 
             let (durable, durable_journal, durable_store, fact_log, initial_fold, stored_messages) =
@@ -391,30 +404,13 @@ impl RuntimeBackend for PiHarness {
                 Vec::new()
             };
 
-            let lineage = spec
-                .checkpoint
-                .as_ref()
-                .map(|checkpoint| checkpoint.lineage().clone())
-                .or_else(|| {
-                    spec.parent.as_ref().map(|parent| {
-                        Lineage::new(
-                            parent.root_session_id(),
-                            Some(parent.session_id().to_owned()),
-                            Origin::Subagent,
-                            1,
-                        )
-                    })
-                })
-                .unwrap_or_else(|| Lineage::root(session_id.clone()));
-
             let (backend_runtime, events) = BackendRuntime::new(session_id.clone());
             let handle = AgentHandle::new(
                 session_id.clone(),
                 model.clone(),
                 Arc::new(UnsupportedFactory),
             )
-            .with_root_session_id(lineage.root_session_id.clone())
-            .with_origin(lineage.origin)
+            .with_lineage(&lineage)
             .with_spawn_factory(spec.spawn_factory.clone())
             .with_child_journal(durable_journal);
 

@@ -34,8 +34,13 @@ pub mod sim {
         MUTATION.load(Ordering::Relaxed) == mutation as u8
     }
 }
-pub(crate) type WorkingDirectoryResolver =
-    Arc<dyn Fn(&str) -> nanocode_agent_core::Result<Option<std::path::PathBuf>> + Send + Sync>;
+pub(crate) type WorkingDirectoryResolver = Arc<
+    dyn Fn(
+            &nanocode_tool_host::SessionEnvironment,
+        ) -> nanocode_agent_core::Result<Option<std::path::PathBuf>>
+        + Send
+        + Sync,
+>;
 type Recipe = Arc<dyn Fn(HarnessRequest) -> BackendFuture<AgentResult> + Send + Sync>;
 
 #[derive(Clone)]
@@ -401,13 +406,13 @@ struct RoutedFactory {
 impl AgentFactory for RoutedFactory {
     fn working_directory(
         &self,
-        session_id: &str,
+        session: &nanocode_tool_host::SessionEnvironment,
     ) -> nanocode_agent_core::Result<Option<std::path::PathBuf>> {
         let directory = self
             .inner
             .working_directory
             .as_ref()
-            .map(|resolve| resolve(session_id))
+            .map(|resolve| resolve(session))
             .transpose()?
             .flatten();
         if let Some(directory) = &directory {

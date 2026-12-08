@@ -1018,6 +1018,32 @@ impl DynamicToolProvider for Mcp {
         })
     }
 
+    /// Waits for discovery (starting on-demand servers) before answering, so a call made before `tools/list`
+    /// returns still finds its tool. A name outside every server's namespace answers at once, unstarted.
+    fn resolve<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        name: &'life1 str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            if !self
+                .servers
+                .iter()
+                .any(|server| name.starts_with(&server.model_namespace))
+            {
+                return false;
+            }
+            self.state
+                .ready_entry(name)
+                .await
+                .is_some_and(|entry| entry.tool_exposure.is_callable())
+        })
+    }
+
     fn execute<'life0, 'life1, 'life2, 'async_trait>(
         &'life0 self,
         name: &'life1 str,
@@ -1074,6 +1100,15 @@ impl DynamicToolProvider for Mcp {
             output
         })
     }
+}
+
+/// A failed call the server may have received and run (its transport dropped after sending, or it timed out): the
+/// error carries nanocode's `outcome_unknown` marker, so no caller records it as a call that did not run. `error` is
+/// what Code Mode throws to the script (`failureText`), as in its own interrupted-call result.
+fn outcome_unknown(message: String) -> ToolOutput {
+    ToolOutput::error(message.clone()).with_structured_result(
+        json!({"outcome": "unknown", "outcome_unknown": true, "error": message}),
+    )
 }
 
 async fn execute_mcp_entry(
@@ -1349,15 +1384,21 @@ async fn call_mcp_entry_outcome(
         Ok(Err(error)) => {
             span.record("status", "failed");
             span.record("otel.status_code", "ERROR");
-            return Err(ToolOutput::error(format!(
+            let message = format!(
                 "MCP tool {}/{} failed: {error}",
                 entry.server_name, entry.remote_name
-            )));
+            );
+            return Err(match error.effect() {
+                McpCallEffect::Unknown => outcome_unknown(message),
+                McpCallEffect::Refused(_) | McpCallEffect::Unsent | McpCallEffect::Unauthorized => {
+                    ToolOutput::error(message)
+                }
+            });
         }
         Err(_) => {
             span.record("status", "timeout");
             span.record("otel.status_code", "ERROR");
-            return Err(ToolOutput::error(format!(
+            return Err(outcome_unknown(format!(
                 "MCP tool {}/{} {}",
                 entry.server_name,
                 entry.remote_name,

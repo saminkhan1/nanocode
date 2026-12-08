@@ -98,6 +98,18 @@ impl DynamicToolProvider for Mcp {
         self.0.supports_parallel_tool_calls(name)
     }
 
+    fn resolve<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        name: &'life1 str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.0.resolve(name)
+    }
+
     fn execute<'life0, 'life1, 'life2, 'async_trait>(
         &'life0 self,
         name: &'life1 str,

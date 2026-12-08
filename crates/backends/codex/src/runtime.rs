@@ -242,7 +242,7 @@ impl RuntimeBackend for CodexHarness {
                     .map(|state| state.shared_store());
                 builder = builder.tools_factory(move |handle| {
                     #[cfg(not(target_family = "wasm"))]
-                    let workspace = placement.working_directory(handle.session_id())
+                    let workspace = placement.working_directory(&handle.session_environment())
                         .map_err(|error| nanocode_tool_host::ToolsBuildError::HostInitialization(error.to_string()))?
                         .map_or_else(|| Arc::clone(&workspace), Arc::from);
                     let mut selected = tools.materialize(handle.clone())?;
@@ -291,6 +291,9 @@ impl RuntimeBackend for CodexHarness {
             }
             if spec.options.stateless_http {
                 builder = builder.stateless_http();
+            }
+            if let Some(parent) = &spec.parent {
+                builder = builder.lineage(parent.child_lineage());
             }
             if let Some(checkpoint) = spec.checkpoint {
                 builder = builder.resume(checkpoint)?;
