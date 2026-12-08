@@ -4,11 +4,13 @@ use std::{os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration
 
 use nanocode_tool_provider::DynamicToolProvider;
 use nanocode_tool_runtime::mcp::{Mcp, McpServer};
+use nanocode_tools::ToolContext;
+use serde_json::json;
 
-/// A stdio MCP server that waits before its handshake, so discovery is still running when a call arrives.
-fn slow_server() -> PathBuf {
+/// A stdio MCP server listing one tool, `echo`, that runs `before` ahead of its handshake and `call` on each call.
+fn server(name: &str, before: &str, call: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "nanocode-mcp-resolve-{}-{:?}",
+        "nanocode-mcp-{name}-{}-{:?}",
         std::process::id(),
         std::thread::current().id()
     ));
@@ -16,19 +18,28 @@ fn slow_server() -> PathBuf {
     let script = dir.join("server");
     std::fs::write(
         &script,
-        r#"#!/bin/sh
-sleep 1
+        format!(
+            r#"#!/bin/sh
+{before}
 read -r _
-echo '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"slow","version":"1"}}}'
+echo '{{"jsonrpc":"2.0","id":0,"result":{{"protocolVersion":"2025-11-25","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"fake","version":"1"}}}}}}'
 read -r _
 read -r _
-echo '{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}'
-while read -r _; do :; done
-"#,
+echo '{{"jsonrpc":"2.0","id":1,"result":{{"tools":[{{"name":"echo","inputSchema":{{"type":"object"}}}}]}}}}'
+while read -r call; do
+{call}
+done
+"#
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     script
+}
+
+/// Waits before its handshake, so discovery is still running when a call arrives.
+fn slow_server() -> PathBuf {
+    server("resolve", "sleep 1", ":")
 }
 
 fn run<F: std::future::Future<Output = ()>>(test: F) {
@@ -77,4 +88,49 @@ fn resolve_waits_for_discovery_and_answers_only_for_its_own_servers() {
             assert!(!provider.resolve("mcp__slow__missing").await);
         });
     }
+}
+
+/// A call the server received and never answered (it died mid-call) may have run, so its error carries the
+/// `outcome_unknown` marker; a tool's own failure answered by the server does not.
+#[test]
+fn a_call_lost_after_sending_is_marked_outcome_unknown() {
+    run(async {
+        let lost = server(
+            "lost",
+            ":",
+            "printf '%s\\n' \"$call\" > \"$0.call\"; exit 0",
+        );
+        let failed = server(
+            "failed",
+            ":",
+            r#"echo '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"no"}],"isError":true}}'"#,
+        );
+        let mut outputs = Vec::new();
+        for script in [&lost, &failed] {
+            let mcp = Mcp::builder()
+                .server("fake", McpServer::stdio(script.display().to_string()))
+                .build()
+                .unwrap();
+            mcp.start();
+            assert!(mcp.resolve("mcp__fake__echo").await);
+            let context = ToolContext::new("test", "session", "call-1", &[], usize::MAX);
+            outputs.push(
+                mcp.execute("mcp__fake__echo", json!({}), context)
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert!(
+            lost.with_extension("call").exists(),
+            "the server received the call"
+        );
+        assert!(!outputs[0].success && !outputs[1].success);
+        assert_eq!(
+            outputs[0].structured_result()["outcome_unknown"],
+            true,
+            "{:?}",
+            outputs[0].structured_result()
+        );
+        assert_ne!(outputs[1].structured_result()["outcome_unknown"], true);
+    });
 }
