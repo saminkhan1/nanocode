@@ -40,6 +40,16 @@ fn journal(error: impl std::fmt::Display) -> LedgerError {
     LedgerError::Journal(error.to_string())
 }
 
+/// What `GateHolds::resolve_if` did with an answer.
+#[derive(Debug)]
+pub enum Resolved {
+    /// The answer was saved, and the hold resumed as this says.
+    Saved(Resumption),
+    /// The hold waits with other content than its caller accepted, so
+    /// nothing was saved; the caller reads it again before answering it.
+    Changed,
+}
+
 /// Lost swaps a release retries before it gives up.
 const RELEASE_RETRIES: usize = 8;
 
@@ -218,13 +228,14 @@ impl GateHolds {
 
     /// Resolves the hold under `key` only while `read` accepts it as waiting,
     /// checked in the write that saves the answer, so an answer never runs a
-    /// hold that changed after its caller read and checked it.
+    /// hold that changed after its caller read and checked it. A waiting hold
+    /// `read` refuses on the record read fresh is `Resolved::Changed`.
     pub async fn resolve_if(
         &self,
         key: &str,
         answer: Answer,
         read: impl Fn(&Hold) -> bool,
-    ) -> Result<Resumption, LedgerError> {
+    ) -> Result<Resolved, LedgerError> {
         // The key is resolved before the running hold is published, so no
         // reader sees that hold as uncertain while its caller may still run it.
         self.journal(
@@ -234,16 +245,14 @@ impl GateHolds {
                 if let Some(waiting @ Hold::Waiting { .. }) = existing
                     && !read(waiting)
                 {
-                    return Err(journal(format!(
-                        "hold `{key}` changed after it was read; read it again"
-                    )));
+                    return Ok((None, Resolved::Changed));
                 }
                 Hold::resolve(existing, key, answer.clone())
-                    .map(|(hold, resumed)| (Some(hold), resumed))
+                    .map(|(hold, resumed)| (Some(hold), Resolved::Saved(resumed)))
                     .map_err(LedgerError::Hold)
             },
-            |resumed| {
-                if matches!(resumed, Resumption::Run { .. }) {
+            |resolved| {
+                if matches!(resolved, Resolved::Saved(Resumption::Run { .. })) {
                     self.resolved.update(|resolved| {
                         resolved.insert(key.to_owned());
                     });
@@ -382,7 +391,12 @@ impl HoldLedger for GateHolds {
         key: &'a str,
         answer: Answer,
     ) -> HostFuture<'a, Result<Resumption, LedgerError>> {
-        Box::pin(self.resolve_if(key, answer, |_| true))
+        Box::pin(async move {
+            match self.resolve_if(key, answer, |_| true).await? {
+                Resolved::Saved(resumed) => Ok(resumed),
+                Resolved::Changed => unreachable!("a check that accepts every hold refused one"),
+            }
+        })
     }
 
     /// The one resolved, unclaimed hold answered for `call_id`. Two such holds
@@ -425,8 +439,10 @@ impl HoldLedger for GateHolds {
                 |()| {},
             )
             .await?;
-            // Only once the settled hold is published, so no reader sees it
-            // running and unresolved before then.
+            // On the tool-host path `claim` took the key out of `resolved`
+            // before the call ran, so the hold read as uncertain while it ran
+            // and this removes nothing. Only a release without a claim keeps
+            // the key until the settled hold is published.
             self.resolved.update(|resolved| resolved.remove(key));
             Ok(())
         })

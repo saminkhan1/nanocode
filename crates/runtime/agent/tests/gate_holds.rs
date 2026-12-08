@@ -12,7 +12,7 @@ use std::{
     sync::Arc,
 };
 
-use nanocode_agent::GateHolds;
+use nanocode_agent::{GateHolds, Resolved};
 use nanocode_durability_core::{StoreError, StoreFuture};
 use nanocode_gatelog::{
     AtRisk, ChunkKey, ChunkSink, Codec, Encoded, GateError, GateStore, Hash, Head, LiveSink,
@@ -1129,45 +1129,57 @@ fn a_record_corrupted_under_a_live_ledger_fails_closed_without_overwriting() {
     });
 }
 
-/// Row 356: whatever brings a changed record into memory between a caller's read of a hold and its answer (here a
-/// read of another key), the answer checked against what the caller read never runs the changed hold.
+/// Row 356: an answer checked against what its caller read never runs a hold changed since, and reads
+/// `Resolved::Changed` (not an unsaved journal), whether the changed record reached memory before the answer (here
+/// through a read of another key) or only the answer's lost save finds it.
 #[test]
 fn an_answer_checked_against_its_read_never_runs_a_hold_changed_since() {
-    run(async {
-        let store = memory();
-        let holds = boot(&store).await;
-        stage(&holds, "k", "c", &json!({ "v": "held" }), &card(1))
-            .await
-            .unwrap();
-        let read = held(&holds, "k").await.expect("the caller reads the hold");
-        let Hold::Waiting { input: read, .. } = read else {
-            panic!("waiting");
-        };
-        let mut tampered: Value =
-            serde_json::from_slice(&store.records().await.unwrap()[0].1).unwrap();
-        tampered["holds"]["k"]["waiting"]["input"] = json!({ "v": "tampered" });
-        store
-            .put_record(
-                &Session::new(format!("nanocode-holds:{OWNER}")),
-                &serde_json::to_vec(&tampered).unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            held(&holds, "elsewhere").await.is_none(),
-            "a miss reads the record again"
-        );
+    for read_again_first in [true, false] {
+        run(async {
+            let store = memory();
+            let holds = boot(&store).await;
+            stage(&holds, "k", "c", &json!({ "v": "held" }), &card(1))
+                .await
+                .unwrap();
+            let read = held(&holds, "k").await.expect("the caller reads the hold");
+            let Hold::Waiting { input: read, .. } = read else {
+                panic!("waiting");
+            };
+            let mut tampered: Value =
+                serde_json::from_slice(&store.records().await.unwrap()[0].1).unwrap();
+            tampered["holds"]["k"]["waiting"]["input"] = json!({ "v": "tampered" });
+            store
+                .put_record(
+                    &Session::new(format!("nanocode-holds:{OWNER}")),
+                    &serde_json::to_vec(&tampered).unwrap(),
+                )
+                .await
+                .unwrap();
+            if read_again_first {
+                assert!(
+                    held(&holds, "elsewhere").await.is_none(),
+                    "a miss reads the record again"
+                );
+            } else {
+                let Some(Hold::Waiting { input, .. }) = held(&holds, "k").await else {
+                    panic!("waiting");
+                };
+                assert_eq!(input.get(), read.get(), "memory still holds what the caller read");
+            }
 
-        let unchanged =
-            |hold: &Hold| matches!(hold, Hold::Waiting { input, .. } if input.get() == read.get());
-        assert!(matches!(
-            holds.resolve_if("k", Answer::Approved, unchanged).await,
-            Err(LedgerError::Journal(_))
-        ));
-        assert!(holds.running("c").await.is_none(), "nothing runs");
-        assert!(
-            matches!(held(&holds, "k").await, Some(Hold::Waiting { .. })),
-            "the hold still waits"
-        );
-    });
+            let unchanged = |hold: &Hold| {
+                matches!(hold, Hold::Waiting { input, .. } if input.get() == read.get())
+            };
+            let resolved = holds.resolve_if("k", Answer::Approved, unchanged).await;
+            assert!(
+                matches!(resolved, Ok(Resolved::Changed)),
+                "read again first {read_again_first}: {resolved:?}"
+            );
+            assert!(holds.running("c").await.is_none(), "nothing runs");
+            assert!(
+                matches!(held(&holds, "k").await, Some(Hold::Waiting { .. })),
+                "the hold still waits"
+            );
+        });
+    }
 }

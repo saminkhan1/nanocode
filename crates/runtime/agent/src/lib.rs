@@ -30,7 +30,7 @@ pub mod turn_log;
 pub use gate_children::gate_children;
 pub use gate_log::{GateLog, GateTurns, SyncTurnFacts, TurnFacts, sim as gate_log_sim};
 pub use gate_wakes::GateWakes;
-pub use gate_holds::GateHolds;
+pub use gate_holds::{GateHolds, Resolved};
 pub use handoff::{
     Base, Missing, ResumeError, Settled, Unresumable, base_checkpoint, settle_pending,
 };
