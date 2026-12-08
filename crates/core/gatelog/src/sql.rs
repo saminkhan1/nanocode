@@ -524,6 +524,22 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         })
     }
 
+    fn swap_record<'a>(
+        &'a self,
+        session: &'a Session,
+        expected: Option<&'a [u8]>,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            match self.layout {
+                Layout::Sole(_) => self.swap_record_sqlite(session, expected, body).await,
+                Layout::Log(_) | Layout::Sqlite(_) => Err(invalid(
+                    "session records live only in the sole writer's gate layout",
+                )),
+            }
+        })
+    }
+
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
         Box::pin(async move {
             match self.layout {

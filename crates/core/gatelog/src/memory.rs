@@ -373,6 +373,25 @@ impl GateStore for MemoryGates {
         })
     }
 
+    fn swap_record<'a>(
+        &'a self,
+        session: &'a Session,
+        expected: Option<&'a [u8]>,
+        body: &'a [u8],
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            Ok(self.memory.update(|memory| {
+                if memory.records.get(session.id()).map(|kept| &kept[..]) != expected {
+                    return false;
+                }
+                memory
+                    .records
+                    .insert(session.id().to_owned(), Arc::from(body));
+                true
+            }))
+        })
+    }
+
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
         Box::pin(async move {
             Ok(self.memory.read(|memory| {

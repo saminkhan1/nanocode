@@ -45,9 +45,13 @@ fn journal(error: impl std::fmt::Display) -> LedgerError {
 /// `Hold::{hold, resolve, release}`. Implements HoldLedger and RemoteBarrier.
 ///
 /// One write runs at a time, and the record is saved before the change is
-/// published, so two answers to one hold never both run. A write that may have
-/// landed without being published (a failed or dropped save) marks the state
-/// stale, and the next write reloads the record first.
+/// published, so two answers to one hold never both run. Each save swaps the
+/// record only if it still holds the bytes this instance last loaded or saved,
+/// so a second instance on the same store (whose claim a sole-writer store
+/// does not fence) cannot overwrite it. A lost swap reloads the record at once
+/// and refuses the write, so a caller reads the changed hold before it can
+/// answer it again. A failed or dropped save, which may have landed, marks the
+/// state stale, and the next write reloads the record first.
 ///
 /// `resolved` holds the keys this instance resolved to `Resumption::Run` and
 /// nobody has claimed yet. A new instance starts with none, so every
@@ -66,6 +70,8 @@ pub struct GateHolds {
     store: SharedGates,
     hold_session: Session,
     state: Atom<HoldState>,
+    /// The record's bytes as this instance last loaded or saved them.
+    saved: Atom<Option<Arc<[u8]>>>,
     resolved: Atom<BTreeSet<String>>,
     effects: Arc<Atom<Effects>>,
     writer: Semaphore,
@@ -86,12 +92,13 @@ impl GateHolds {
             ));
         }
         let hold_session = hold_session(session_id);
-        let state = load(&store, &hold_session).await?;
+        let (state, saved) = load(&store, &hold_session).await?;
         Ok(Self {
             facts,
             store,
             hold_session,
             state: Atom::new(state),
+            saved: Atom::new(saved),
             resolved: Atom::default(),
             effects: Arc::new(Atom::new(Effects::default())),
             writer: Semaphore::new(1),
@@ -104,13 +111,29 @@ impl GateHolds {
         self
     }
 
-    async fn persist(&self, state: &HoldState) -> Result<(), StoreError> {
-        let epoch = self.facts.head_epoch().await.map_err(stored)?;
-        let body =
-            serde_json::to_vec(state).map_err(|e| StoreError::NotCommitted(e.to_string()))?;
-        self.store
-            .put_record_fenced(&self.hold_session, epoch, &body)
-            .await
+    /// Swaps the record to `state`; false when it no longer holds what this
+    /// instance last loaded or saved.
+    async fn persist(&self, state: &HoldState) -> Result<bool, StoreError> {
+        let body: Arc<[u8]> = serde_json::to_vec(state)
+            .map_err(|e| StoreError::NotCommitted(e.to_string()))?
+            .into();
+        let expected = self.saved.get();
+        let swapped = self
+            .store
+            .swap_record(&self.hold_session, expected.as_deref(), &body)
+            .await?;
+        if swapped {
+            self.saved.set(Some(body));
+        }
+        Ok(swapped)
+    }
+
+    async fn reload(&self) -> Result<(), StoreError> {
+        let (state, saved) = load(&self.store, &self.hold_session).await?;
+        self.state.set(state);
+        self.saved.set(saved);
+        self.stale.set(false);
+        Ok(())
     }
 
     /// Bytes written by the last persist.
@@ -179,12 +202,7 @@ impl GateHolds {
             .await
             .map_err(|e| journal(stored(e)))?;
         if *self.stale.get() {
-            self.state.set(
-                load(&self.store, &self.hold_session)
-                    .await
-                    .map_err(journal)?,
-            );
-            self.stale.set(false);
+            self.reload().await.map_err(journal)?;
         }
         let current = self.state.get();
         let existing = current.holds.get(key);
@@ -202,7 +220,12 @@ impl GateHolds {
         state.version += 1;
         state.holds.insert(key.to_owned(), hold);
         self.stale.set(true);
-        self.persist(&state).await.map_err(journal)?;
+        if !self.persist(&state).await.map_err(journal)? {
+            self.reload().await.map_err(journal)?;
+            return Err(journal(format!(
+                "the hold record changed under this writer; read hold `{key}` again"
+            )));
+        }
         saved(&decided);
         self.state.set(state);
         self.stale.set(false);
@@ -210,16 +233,22 @@ impl GateHolds {
     }
 }
 
-async fn load(store: &SharedGates, session: &Session) -> Result<HoldState, StoreError> {
+async fn load(
+    store: &SharedGates,
+    session: &Session,
+) -> Result<(HoldState, Option<Arc<[u8]>>), StoreError> {
     let records = store.records().await?;
     match records.into_iter().find(|(id, _)| id == session.id()) {
-        Some((_, body)) => serde_json::from_slice::<HoldState>(&body).map_err(|error| {
-            StoreError::Backend(format!(
-                "corrupt gate hold record for {}: {error}",
-                session.id()
-            ))
-        }),
-        None => Ok(HoldState::default()),
+        Some((_, body)) => {
+            let state = serde_json::from_slice::<HoldState>(&body).map_err(|error| {
+                StoreError::Backend(format!(
+                    "corrupt gate hold record for {}: {error}",
+                    session.id()
+                ))
+            })?;
+            Ok((state, Some(body.into())))
+        }
+        None => Ok((HoldState::default(), None)),
     }
 }
 
