@@ -1201,7 +1201,30 @@ impl HandHost for NativeHost {
         nanocode_platform::spawn_task(task);
     }
 
+    /// A copy reaches this hand's files only when the hand serves its workspace tools (shell and files), which
+    /// already reach them: a hand serving only other tools (a desktop's `computer`) offers no file to a copy. A copy
+    /// relays through the brain's socket to each hand; no hand opens a listener or dials another hand for one.
     fn peer(&self, operation: PeerOperation) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
+        if !self.tools.workspace_enabled() {
+            return Box::pin(async {
+                Err(CodeModeHostError::new(
+                    "this hand serves no workspace tools, so a copy cannot read or write its files; nothing was copied",
+                ))
+            });
+        }
+        if matches!(
+            operation,
+            PeerOperation::Serve { .. }
+                | PeerOperation::Pull { .. }
+                | PeerOperation::Receive { .. }
+                | PeerOperation::Push { .. }
+        ) {
+            return Box::pin(async {
+                Err(CodeModeHostError::new(
+                    "this hand transfers no file directly to another hand; copies relay through the brain",
+                ))
+            });
+        }
         let workspace = self.workspace.clone();
         Box::pin(async move { super::peer::execute_peer(&workspace, operation).await })
     }
@@ -1663,4 +1686,128 @@ async fn serve_link<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         let _ = nanocode_platform::timeout(LEAVE_CLOSE, &mut writer.0).await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod peer_tests {
+    use super::*;
+
+    fn peer(
+        tools: crate::Tools,
+        root: &std::path::Path,
+        operation: PeerOperation,
+    ) -> Result<Value, String> {
+        let host = NativeHost {
+            workspace: root.to_path_buf(),
+            tools,
+        };
+        nanocode_executor::Builder::new_current_thread()
+            .build()
+            .expect("a runtime")
+            .block_on(host.peer(operation))
+            .map_err(|error| error.to_string())
+    }
+
+    fn root() -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "nanocode-peer-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).expect("root");
+        std::fs::write(root.join("secret.txt"), b"key").expect("file");
+        root
+    }
+
+    /// A hand that serves no workspace tools (a desktop or a cloud computer serving only `computer`) offers none of
+    /// its files to a copy: every peer operation is refused and nothing is read or written.
+    #[test]
+    fn a_hand_without_workspace_tools_refuses_every_peer_operation() {
+        let root = root();
+        let none = || {
+            crate::Tools::builder()
+                .without_defaults()
+                .build()
+                .expect("tools")
+        };
+        let read = peer(
+            none(),
+            &root,
+            PeerOperation::Stat {
+                path: root.join("secret.txt").display().to_string(),
+            },
+        );
+        assert!(read.is_err(), "a stat is refused: {read:?}");
+        let read = peer(
+            none(),
+            &root,
+            PeerOperation::Read {
+                path: root.join("secret.txt").display().to_string(),
+                rel_path: None,
+                offset: 0,
+                length: 3,
+            },
+        );
+        assert!(read.is_err(), "a read is refused: {read:?}");
+        let local = peer(
+            none(),
+            &root,
+            PeerOperation::LocalCopy {
+                src_path: "secret.txt".to_owned(),
+                dst_path: "copied.txt".to_owned(),
+            },
+        );
+        assert!(local.is_err(), "a local copy is refused: {local:?}");
+        assert!(!root.join("copied.txt").exists(), "nothing was written");
+        let stat = peer(
+            crate::Tools::builder().build().expect("tools"),
+            &root,
+            PeerOperation::Stat {
+                path: "secret.txt".to_owned(),
+            },
+        );
+        assert!(
+            stat.is_ok(),
+            "a hand serving its workspace answers a stat: {stat:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// No hand opens a listener or dials another hand for a copy, whatever tools it serves.
+    #[test]
+    fn a_hand_never_transfers_directly() {
+        let root = root();
+        let tools = || crate::Tools::builder().build().expect("tools");
+        for operation in [
+            PeerOperation::Serve {
+                path: "secret.txt".to_owned(),
+                token: "t".repeat(32),
+                ttl_ms: 1_000,
+            },
+            PeerOperation::Receive {
+                dst_path: "in.txt".to_owned(),
+                token: "t".repeat(32),
+                ttl_ms: 1_000,
+            },
+            PeerOperation::Pull {
+                addrs: vec!["ws://127.0.0.1:1/".to_owned()],
+                token: "t".repeat(32),
+                dst_path: "in.txt".to_owned(),
+            },
+            PeerOperation::Push {
+                addrs: vec!["ws://127.0.0.1:1/".to_owned()],
+                token: "t".repeat(32),
+                src_path: "secret.txt".to_owned(),
+            },
+        ] {
+            let name = format!("{operation:?}");
+            let answer = peer(tools(), &root, operation);
+            assert!(
+                answer.as_ref().is_err_and(|error| error.contains("relay")),
+                "{name}: {answer:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

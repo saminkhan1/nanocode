@@ -61,10 +61,13 @@ pub enum HandEvent {
 pub type ConfirmRefusal =
     std::sync::Arc<dyn Fn(u16) -> nanocode_sync::future::BoxFuture<'static, bool> + Send + Sync>;
 
-/// The version every [`Hand`] built from this tree advertises in its catalog unless the embedder names another, so a
-/// brain can refuse a hand built from another tree. Fork-owned (Wexpro): it names the upstream commit this fork sits
-/// on and changes with each fork sync.
-pub const HAND_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+wexpro.3bd6e6f9");
+/// The version every [`Hand`] built from this tree advertises in its catalog unless the embedder names another
+/// (fork-owned, Wexpro): the crate version, the upstream commit the fork sits on,
+/// and the last fork fix that changed what a hand does (`f16`: peer copy only from a hand serving its workspace, and
+/// never directly). Bump the suffix with every fork fix that changes a hand. A brain that pins this tree refuses any
+/// other version, so a `nanocode hand` built from another tree never attaches by mistake. It is a drift guard, not a
+/// security boundary: a hand can report any version it likes.
+pub const HAND_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+wexpro.3bd6e6f9.f16");
 
 pub struct Hand {
     endpoint: HandEndpoint,
