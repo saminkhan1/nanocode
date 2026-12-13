@@ -684,6 +684,7 @@
     }
 
     function yield_control() {
+      ensurePump();
       nativeYield();
     }
 
