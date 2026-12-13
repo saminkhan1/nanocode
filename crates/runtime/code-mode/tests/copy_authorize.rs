@@ -173,3 +173,30 @@ fn an_authorized_copy_runs_and_names_both_ends() {
         json!({ "from_hand": "a", "from_path": "/src/f.txt", "to_hand": "a", "to_path": "/dst/f.txt" })
     );
 }
+
+/// A copy between two hands relays through the brain's own sockets to each hand: neither hand is asked to open a
+/// listener or dial the other (`Serve`, `Pull`, `Receive`, `Push`), so no hand-to-hand socket bypasses the brain or
+/// outlives its teardown.
+#[test]
+fn a_cross_hand_copy_relays_through_the_brain_and_opens_no_direct_socket() {
+    let pool = pool("none");
+    let _ = copy(&pool, "a", "b");
+    let asked: Vec<String> = pool
+        .a
+        .peered
+        .lock()
+        .unwrap()
+        .iter()
+        .chain(pool.b.peered.lock().unwrap().iter())
+        .cloned()
+        .collect();
+    assert!(!asked.is_empty(), "the copy reached a hand");
+    for operation in &asked {
+        for direct in ["Serve", "Pull", "Receive", "Push"] {
+            assert!(
+                !operation.starts_with(direct),
+                "a hand was asked to transfer directly: {operation}"
+            );
+        }
+    }
+}

@@ -586,50 +586,8 @@ pub async fn copy_between(
             .map_err(|err| CodeModeHostError::new(format!("local copy reply: {err}")));
     }
 
-    let token = random_token()?;
-    if let Ok(serve_val) = from
-        .peer(PeerOperation::Serve {
-            path: from_path.to_owned(),
-            token: token.clone(),
-            ttl_ms: PEER_TTL_MS,
-        })
-        .await
-        && let Ok(served) = serde_json::from_value::<PeerServeReply>(serve_val)
-        && !served.addrs.is_empty()
-        && let Ok(pull_val) = to
-            .peer(PeerOperation::Pull {
-                addrs: served.addrs,
-                token,
-                dst_path: to_path.to_owned(),
-            })
-            .await
-        && let Ok(result) = serde_json::from_value::<PeerCopyResult>(pull_val)
-    {
-        return Ok(result);
-    }
-
-    let push_token = random_token()?;
-    if let Ok(recv_val) = to
-        .peer(PeerOperation::Receive {
-            dst_path: to_path.to_owned(),
-            token: push_token.clone(),
-            ttl_ms: PEER_TTL_MS,
-        })
-        .await
-        && let Ok(recv) = serde_json::from_value::<PeerReceiveReply>(recv_val)
-        && !recv.addrs.is_empty()
-        && let Ok(push_val) = from
-            .peer(PeerOperation::Push {
-                addrs: recv.addrs,
-                token: push_token,
-                src_path: from_path.to_owned(),
-            })
-            .await
-        && let Ok(result) = serde_json::from_value::<PeerCopyResult>(push_val)
-    {
-        return Ok(result);
-    }
-
+    // Hands never transfer directly (`Serve`/`Pull`, `Receive`/`Push`): every copy between two hands relays
+    // through the brain's own socket to each, so none bypasses the brain or outlives its teardown.
     relay_copy(from, from_path, to, to_path).await
 }
 
