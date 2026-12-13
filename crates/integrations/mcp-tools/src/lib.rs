@@ -804,6 +804,11 @@ impl McpHandle {
             .iter()
             .find(|server| server.name == server_name)
             .ok_or_else(|| McpControlError::UnknownServer(server_name.to_owned()))?;
+        if self.http_sender.is_some() {
+            return Err(McpControlError::OAuth(format!(
+                "MCP server `{server_name}` sends through McpBuilder::http_sender, which does not log in with OAuth"
+            )));
+        }
         let store = self
             .oauth_store
             .clone()

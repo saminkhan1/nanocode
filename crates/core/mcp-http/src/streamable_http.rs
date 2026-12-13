@@ -85,6 +85,7 @@ pub struct HttpOptions {
     pub max_response_bytes: Option<usize>,
     pub standalone_stream: bool,
     pub reuse_connections: bool,
+    pub resend_after_expiry: bool,
 }
 
 impl Default for HttpOptions {
@@ -93,6 +94,7 @@ impl Default for HttpOptions {
             max_response_bytes: None,
             standalone_stream: true,
             reuse_connections: false,
+            resend_after_expiry: true,
         }
     }
 }
@@ -758,7 +760,9 @@ impl Shared {
     async fn post_with_recovery(self: &Arc<Self>, message: &Message) -> Result<(), TransportError> {
         let state = self.state();
         match self.post(message, &state).await {
-            Err(PostError::SessionExpired) if state.initialize.is_some() => {
+            Err(PostError::SessionExpired)
+                if state.initialize.is_some() && self.options.resend_after_expiry =>
+            {
                 nanocode_trace::info!(
                     "session expired (HTTP 404), attempting transparent re-initialization"
                 );
