@@ -75,7 +75,6 @@ pub struct Mcp {
     oauth_store: Option<Arc<dyn McpOAuthStore>>,
     #[cfg(not(target_family = "wasm"))]
     oauth_metadata: Arc<nanocode_mcp_http::oauth::OAuthMetadataCache>,
-    #[cfg(target_family = "wasm")]
     http_sender: Option<Arc<dyn nanocode_http::layer::Sender>>,
 
     #[cfg(not(target_family = "wasm"))]
@@ -91,7 +90,6 @@ pub(crate) struct Launcher {
     oauth_store: Option<Arc<dyn McpOAuthStore>>,
     #[cfg(not(target_family = "wasm"))]
     oauth_metadata: Arc<nanocode_mcp_http::oauth::OAuthMetadataCache>,
-    #[cfg(target_family = "wasm")]
     http_sender: Option<Arc<dyn nanocode_http::layer::Sender>>,
     #[cfg(not(target_family = "wasm"))]
     session: Arc<OnceLock<SessionEnvironment>>,
@@ -116,7 +114,6 @@ pub struct McpBuilder {
     servers: BTreeMap<String, McpServer>,
     #[cfg(not(target_family = "wasm"))]
     oauth_store: Option<Arc<dyn McpOAuthStore>>,
-    #[cfg(target_family = "wasm")]
     http_sender: Option<Arc<dyn nanocode_http::layer::Sender>>,
     duplicate: Option<String>,
     discovery_timeout: Option<Duration>,
@@ -130,6 +127,7 @@ pub struct McpHandle {
     state: Arc<ProviderState>,
     oauth_store: Option<Arc<dyn McpOAuthStore>>,
     oauth_metadata: Arc<nanocode_mcp_http::oauth::OAuthMetadataCache>,
+    http_sender: Option<Arc<dyn nanocode_http::layer::Sender>>,
     session: Arc<OnceLock<SessionEnvironment>>,
 }
 
@@ -344,6 +342,7 @@ impl Mcp {
             state: Arc::clone(&self.state),
             oauth_store: self.oauth_store.clone(),
             oauth_metadata: Arc::clone(&self.oauth_metadata),
+            http_sender: self.http_sender.clone(),
             session: Arc::clone(&self.session),
         }
     }
@@ -577,7 +576,6 @@ impl Tool for PreparedMcpTool {
 }
 
 impl McpBuilder {
-    #[cfg(target_family = "wasm")]
     #[must_use]
     pub fn http_sender(mut self, sender: Arc<dyn nanocode_http::layer::Sender>) -> Self {
         self.http_sender = Some(sender);
@@ -662,7 +660,6 @@ impl McpBuilder {
             oauth_store: self.oauth_store.clone(),
             #[cfg(not(target_family = "wasm"))]
             oauth_metadata: Arc::clone(&oauth_metadata),
-            #[cfg(target_family = "wasm")]
             http_sender: self.http_sender.clone(),
             #[cfg(not(target_family = "wasm"))]
             session: Arc::clone(&session),
@@ -679,7 +676,6 @@ impl McpBuilder {
             oauth_store: self.oauth_store,
             #[cfg(not(target_family = "wasm"))]
             oauth_metadata,
-            #[cfg(target_family = "wasm")]
             http_sender: self.http_sender,
             #[cfg(not(target_family = "wasm"))]
             session,
@@ -744,6 +740,7 @@ impl McpHandle {
             self.session.get(),
             self.oauth_store.clone(),
             Arc::clone(&self.oauth_metadata),
+            self.http_sender.as_ref(),
             parent,
         )
         .await;
@@ -917,7 +914,6 @@ impl Launcher {
             let oauth_metadata = Arc::clone(&self.oauth_metadata);
             #[cfg(not(target_family = "wasm"))]
             let session = self.session.get().cloned();
-            #[cfg(target_family = "wasm")]
             let sender = self.http_sender.clone();
             let span = info_span!(
                 target: "nanocode_code_mode",
@@ -937,6 +933,7 @@ impl Launcher {
                     session.as_ref(),
                     oauth_store,
                     oauth_metadata,
+                    sender.as_ref(),
                     &span,
                 )
                 .await;
