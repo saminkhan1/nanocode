@@ -262,6 +262,30 @@ impl GateHolds {
         .await
     }
 
+    pub async fn forget_input(&self, key: &str) -> Result<bool, LedgerError> {
+        self.journal(
+            key,
+            true,
+            |existing| {
+                if matches!(existing, Some(Hold::Running { .. }))
+                    && self.resolved.read(|resolved| resolved.contains(key))
+                {
+                    return Err(journal(format!(
+                        "hold `{key}` is answered and still runs here"
+                    )));
+                }
+                Hold::forget_input(existing, key)
+                    .map(|hold| {
+                        let forgot = hold.is_some();
+                        (hold, forgot)
+                    })
+                    .map_err(LedgerError::Hold)
+            },
+            |_| {},
+        )
+        .await
+    }
+
     /// Saves the hold `next` decides for `key`, runs `saved`, then publishes
     /// the hold. `next` returning no hold writes nothing.
     ///
