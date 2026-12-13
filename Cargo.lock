@@ -214,6 +214,8 @@ dependencies = [
  "nanocode-sync",
  "nanocode-tool-contracts",
  "nanocode-tool-host",
+ "nanocode-tool-provider",
+ "nanocode-tools",
  "nanocode-trace",
  "nanocode-turnlog",
  "serde",

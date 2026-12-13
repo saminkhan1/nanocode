@@ -1183,3 +1183,61 @@ fn an_answer_checked_against_its_read_never_runs_a_hold_changed_since() {
         });
     }
 }
+
+type Boxed<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+struct Resuming(Arc<std::sync::atomic::AtomicUsize>);
+
+impl nanocode_tool_provider::DynamicToolProvider for Resuming {
+    fn contains(&self, name: &str) -> bool {
+        name == "write"
+    }
+
+    fn resumes(&self, _name: &str) -> bool {
+        true
+    }
+
+    fn recover<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        _name: &'life1 str,
+        _input: Value,
+        _context: nanocode_tools::ToolContext<'life2>,
+    ) -> Boxed<'async_trait, Option<nanocode_tools::ToolOutput>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Some(nanocode_tools::ToolOutput::text("ran")) })
+    }
+}
+
+struct RefuseAll;
+
+impl nanocode_tool_host::hold::HoldPolicy for RefuseAll {
+    fn judge<'a>(&'a self, _call: HoldCall<'a>) -> Boxed<'a, nanocode_tool_host::hold::Judgment> {
+        Box::pin(async {
+            nanocode_tool_host::hold::Judgment::Refuse {
+                message: "refused".to_owned(),
+            }
+        })
+    }
+}
+
+#[test]
+fn a_held_provider_never_resumes_a_call_its_policy_did_not_judge() {
+    run(async {
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let holds = nanocode_tool_host::hold::Holds::new(
+            Arc::new(RefuseAll),
+            Arc::new(boot(&memory()).await),
+        );
+        let held = holds.wrap_provider(Arc::new(Resuming(Arc::clone(&ran))));
+        assert!(!held.resumes("write"));
+        let context = nanocode_tools::ToolContext::new("model", "sess-1", "call-1", &[], 0);
+        assert!(held.recover("write", json!({}), context).await.is_none());
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
+    });
+}
