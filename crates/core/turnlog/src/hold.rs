@@ -166,6 +166,32 @@ impl Hold {
         }
     }
 
+    pub fn forget_input(existing: Option<&Self>, key: &str) -> Result<Option<Self>, HoldError> {
+        match existing {
+            None => Err(HoldError::Unknown {
+                key: key.to_owned(),
+            }),
+            Some(Self::Waiting { .. }) => Err(HoldError::NotRunning {
+                key: key.to_owned(),
+            }),
+            Some(Self::Running { input, .. }) if input.get() == RawValue::NULL.get() => Ok(None),
+            Some(Self::Running {
+                answered,
+                call_id,
+                tool,
+                turn,
+                ..
+            }) => Ok(Some(Self::Running {
+                answered: *answered,
+                call_id: call_id.clone(),
+                input: RawValue::NULL.to_owned(),
+                tool: tool.clone(),
+                turn: turn.clone(),
+            })),
+            Some(Self::Settled { .. }) => Ok(None),
+        }
+    }
+
     #[must_use]
     pub fn turn(&self) -> Option<&str> {
         match self {
@@ -209,6 +235,19 @@ impl Hold {
                 },
                 Self::Settled { answered, .. },
             ) => running == answered,
+            (
+                Self::Running {
+                    answered: running,
+                    tool: was,
+                    ..
+                },
+                Self::Running {
+                    answered,
+                    input,
+                    tool,
+                    ..
+                },
+            ) => running == answered && was == tool && input.get() == RawValue::NULL.get(),
             _ => false,
         }
     }
