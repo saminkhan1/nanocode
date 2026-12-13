@@ -62,3 +62,6 @@ name = "gatelog_parity"
 
 [[test]]
 name = "gate_holds"
+
+[[test]]
+name = "session_log_delete"

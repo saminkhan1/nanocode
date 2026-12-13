@@ -86,6 +86,7 @@ pub struct GateHolds {
     /// The record's bytes as this instance last loaded or saved them.
     saved: Atom<Option<Arc<[u8]>>>,
     resolved: Atom<BTreeSet<String>>,
+    claimed: Atom<BTreeSet<String>>,
     effects: Arc<Atom<Effects>>,
     writer: Semaphore,
     /// True while a save is in flight, and after one that may have landed unseen.
@@ -114,6 +115,7 @@ impl GateHolds {
             state: Atom::new(state),
             saved: Atom::new(saved),
             resolved: Atom::default(),
+            claimed: Atom::default(),
             effects: Arc::new(Atom::new(Effects::default())),
             writer: Semaphore::new(1),
             stale: Atom::new(false),
@@ -268,7 +270,8 @@ impl GateHolds {
             true,
             |existing| {
                 if matches!(existing, Some(Hold::Running { .. }))
-                    && self.resolved.read(|resolved| resolved.contains(key))
+                    && (self.resolved.read(|resolved| resolved.contains(key))
+                        || self.claimed.read(|claimed| claimed.contains(key)))
                 {
                     return Err(journal(format!(
                         "hold `{key}` is answered and still runs here"
@@ -447,7 +450,13 @@ impl HoldLedger for GateHolds {
     }
 
     fn claim<'a>(&'a self, key: &'a str) -> HostFuture<'a, bool> {
-        Box::pin(async move { self.resolved.update(|resolved| resolved.remove(key)) })
+        Box::pin(async move {
+            let claimed = self.resolved.update(|resolved| resolved.remove(key));
+            if claimed {
+                self.claimed.update(|running| running.insert(key.to_owned()));
+            }
+            claimed
+        })
     }
 
     fn release<'a>(&'a self, key: &'a str) -> HostFuture<'a, Result<(), LedgerError>> {
@@ -468,6 +477,7 @@ impl HoldLedger for GateHolds {
             // and this removes nothing. Only a release without a claim keeps
             // the key until the settled hold is published.
             self.resolved.update(|resolved| resolved.remove(key));
+            self.claimed.update(|claimed| claimed.remove(key));
             Ok(())
         })
     }

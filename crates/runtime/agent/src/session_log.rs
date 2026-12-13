@@ -3058,7 +3058,20 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> SessionLog<H> {
     }
 
     pub async fn delete(&self) -> Result<bool, StoreError> {
-        self.log.delete().await
+        self.write(|log, writer| {
+            Box::pin(async move {
+                if !writer.buffer.is_empty() {
+                    return Err(StoreError::NotCommitted(
+                        "the session log holds events it has not written, so it deletes nothing".into(),
+                    ));
+                }
+                let deleted = log.delete().await?;
+                writer.ready = false;
+                writer.stale = true;
+                Ok(deleted)
+            })
+        })
+        .await
     }
 
     pub async fn flush(&self) -> Result<(), StoreError> {
