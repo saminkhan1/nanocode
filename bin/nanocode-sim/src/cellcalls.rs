@@ -1573,7 +1573,21 @@ fn nested_effects(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Resu
             "nested_effects: the exec of {calls} nested calls did not succeed"
         ));
     }
-    let effects = effects.try_iter().collect::<Vec<_>>();
+    // The cell itself is a gated call (upstream gates cells), so its own `before` opens the record and its
+    // `after` closes it; every nested call sits between them.
+    let cell = format!("{session}-exec");
+    let mut effects = effects.try_iter().collect::<Vec<_>>();
+    if !matches!(effects.first(), Some(Effect::Before(id)) if *id == cell)
+        || !matches!(effects.last(), Some(Effect::After(id)) if *id == cell)
+    {
+        return Err(format!(
+            "nested_effects: the cell's own before and after do not enclose its nested calls: {:?} .. {:?}",
+            effects.first(),
+            effects.last()
+        ));
+    }
+    effects.pop();
+    effects.remove(0);
     let mut ids = HashSet::new();
     for index in 0..calls {
         let at = usize::try_from(index * 2).expect("an effect index fits in usize");
