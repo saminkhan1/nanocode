@@ -55,3 +55,6 @@ bench = false
 
 [[test]]
 name = "copy_authorize"
+
+[[test]]
+name = "websocket_reader"

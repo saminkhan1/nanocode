@@ -441,9 +441,7 @@ fn start_saving() -> std::io::Result<SavingJobs> {
             let saving = &mut saving;
             let work = async move {
                 match job {
-                    SavingJob::Persist { record, started } => {
-                        record.save(saving, &started).await
-                    }
+                    SavingJob::Persist { record, started } => record.save(saving, &started).await,
                     SavingJob::Finish(record) => {
                         record.save_finished(saving).await;
                         Ok(())
