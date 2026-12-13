@@ -673,6 +673,7 @@ dependencies = [
  "nanocode-cell-journal",
  "nanocode-code-mode-engine",
  "nanocode-digest",
+ "nanocode-executor",
  "nanocode-image",
  "nanocode-platform",
  "nanocode-process-contracts",

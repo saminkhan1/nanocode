@@ -42,6 +42,9 @@ nanocode-code-mode-engine = { path = "../code-mode-engine", version = "0.7.0", d
 local-cells = ["dep:nanocode-code-mode-engine"]
 local-cells-builtins = ["local-cells", "nanocode-code-mode-engine/builtins"]
 
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+nanocode-executor.workspace = true
+
 [lints]
 workspace = true
 
@@ -49,3 +52,6 @@ workspace = true
 test = false
 doctest = false
 bench = false
+
+[[test]]
+name = "copy_authorize"
