@@ -1480,6 +1480,9 @@ impl Client {
                         Some(local) => Some(local),
                         None => adopted(&adopter, &context.session_id, &name).await,
                     };
+                    // TODO(wexpro): a copy a remote cell asks for runs here, outside the registry's
+                    // `gated_nested` (fork fix 17), so its reply would reach the cell ungated. Wexpro runs no remote
+                    // cells; if it ever does, route this through the effect gate first.
                     if hand.is_none() && name == crate::embedded::COPY_HOST_TOOL {
                         let (_, mut authoritative) = local.ok_or_else(|| {
                             error("brain callback origin for cross-hand copy unavailable")
