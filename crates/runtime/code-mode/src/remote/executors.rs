@@ -532,7 +532,7 @@ impl HandCalls for ExecutorCalls {
         from_path: &'a str,
         to_hand: Option<&'a str>,
         to_path: &'a str,
-        _context: ToolContext<'a>,
+        context: ToolContext<'a>,
     ) -> HostFuture<'a, ToolOutput> {
         Box::pin(async move {
             let Some(state) = self.state.upgrade() else {
@@ -558,15 +558,48 @@ impl HandCalls for ExecutorCalls {
                 let Some(to_host) = state.executors.get(to_name).cloned() else {
                     return Err(format!("hand `{to_name}` is not attached"));
                 };
-                Ok((from_host, to_host, from_name == to_name))
+                Ok((
+                    [Arc::<str>::from(from_name), Arc::from(to_name)],
+                    from_host,
+                    to_host,
+                    state.authorizer.clone(),
+                ))
             });
-            let (from_host, to_host, same_hand) = match resolved {
+            let ([from_name, to_name], from_host, to_host, authorizer) = match resolved {
                 Ok(pair) => pair,
                 Err(message) => {
                     return ToolOutput::error(message.clone())
                         .with_structured_result(serde_json::json!(message));
                 }
             };
+            let same_hand = from_name == to_name;
+            if let Some(authorizer) = authorizer {
+                let input = json!({
+                    "from_hand": &*from_name,
+                    "from_path": from_path,
+                    "to_hand": &*to_name,
+                    "to_path": to_path,
+                });
+                let hands = if same_hand {
+                    &[&from_name][..]
+                } else {
+                    &[&from_name, &to_name][..]
+                };
+                for hand in hands {
+                    if let HandCallDecision::Refuse(refusal) = authorizer
+                        .authorize_call(
+                            context.session_id(),
+                            hand,
+                            crate::embedded::COPY_HOST_TOOL,
+                            &input,
+                        )
+                        .await
+                    {
+                        return ToolOutput::error(refusal.clone())
+                            .with_structured_result(serde_json::json!(refusal));
+                    }
+                }
+            }
             match super::copy_between(
                 from_host.as_ref(),
                 from_path,
