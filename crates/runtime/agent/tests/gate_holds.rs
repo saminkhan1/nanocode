@@ -1241,3 +1241,32 @@ fn a_held_provider_never_resumes_a_call_its_policy_did_not_judge() {
         assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
     });
 }
+
+/// `forget_input` clears the input only of a hold that will never run here: never a waiting hold, an answered one not
+/// yet claimed, or one claimed and still running; a running hold a later process found (uncertain) is cleared once.
+#[test]
+fn forgetting_an_input_spares_every_hold_that_may_still_run() {
+    run(async {
+        let store = memory();
+        let holds = boot(&store).await;
+        stage(&holds, "w", "cw", &json!({ "v": 1 }), &card(1)).await.unwrap();
+        assert!(holds.forget_input("w").await.is_err(), "a waiting hold");
+        stage(&holds, "r", "cr", &json!({ "v": 2 }), &card(1)).await.unwrap();
+        holds.resolve("r", Answer::Approved).await.unwrap();
+        assert!(holds.forget_input("r").await.is_err(), "an answered hold not yet claimed");
+        assert!(holds.claim("r").await);
+        assert!(holds.forget_input("r").await.is_err(), "a claimed hold still running");
+        holds.release("r").await.unwrap();
+        assert!(!holds.forget_input("r").await.unwrap(), "a settled hold keeps no input");
+
+        stage(&holds, "u", "cu", &json!({ "secret": "x" }), &card(1)).await.unwrap();
+        holds.resolve("u", Answer::Approved).await.unwrap();
+        assert!(holds.claim("u").await);
+        let holds = boot(&store).await;
+        assert!(holds.forget_input("u").await.unwrap());
+        assert!(matches!(held(&holds, "u").await, Some(Hold::Running { input, .. }) if input.get() == "null"));
+        assert!(!holds.forget_input("u").await.unwrap());
+        assert_eq!(uncertain(&holds).await, vec!["u".to_owned()]);
+        assert!(holds.forget_input("missing").await.is_err());
+    });
+}
