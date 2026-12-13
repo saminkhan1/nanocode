@@ -551,6 +551,12 @@ fn tally(tally: &Tally, id: &EventId, target: &Target, action: &Action, revision
 }
 
 impl Mirror {
+    /// Whether a platform event on `thread` is `task`'s: the thread is, or once was, linked to it.
+    pub fn concerns(&self, task: &TaskId, thread: &Target) -> bool {
+        let linked = |target: &Target| self.ever.contains(&(task.clone(), target.clone()));
+        linked(thread) || self.threads.get(thread).is_some_and(linked)
+    }
+
     pub(crate) fn holds(&self, task: &TaskId) -> bool {
         self.ever.iter().any(|(held, _)| held == task)
     }
@@ -979,6 +985,18 @@ fn status_text(change: &Change) -> Option<String> {
 }
 
 impl Fold {
+    /// Whether `op` names `task`: by its id, or as a platform event on a thread that is or was linked to it.
+    pub fn names(&self, task: &TaskId, op: &Op) -> bool {
+        match op {
+            Op::Sync { sync } => match (sync.task(), sync.thread()) {
+                (Some(named), _) => named == task,
+                (None, Some((thread, _))) => self.mirror.concerns(task, thread),
+                (None, None) => false,
+            },
+            _ => op.task() == Some(task),
+        }
+    }
+
     pub const fn mirror(&self) -> &Mirror {
         &self.mirror
     }

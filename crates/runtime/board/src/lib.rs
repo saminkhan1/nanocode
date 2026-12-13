@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use nanocode_turnlog::LogHost;
+use nanocode_durability_core::StoreError;
+use nanocode_turnlog::{Compaction, LogHost};
 
 pub use nanocode_board_fold::*;
 
@@ -174,6 +175,74 @@ impl Board {
     /// The host this board reads and appends through.
     pub fn host(&self) -> &Arc<dyn LogHost> {
         &self.host
+    }
+
+    /// Erases `task` from the scope's log: every row that names it (its own writes, refused ones too, and the platform
+    /// events on a thread linked to it) is rewritten in place as [`Op::Forgotten`], keeping the row's event id, writer
+    /// and time, so a retried write is still answered by its row. The board then folds the log again, where the task
+    /// was never posted, and saves its checkpoint over one the host already keeps, which held the task. Rows of other
+    /// tasks are kept as written, a child naming it as its parent included. A write naming the task that lands while
+    /// this runs is not erased: the caller keeps them out. Returns how many rows it rewrote.
+    pub async fn forget(&mut self, task: &TaskId) -> Result<usize, BoardError> {
+        self.catch_up().await?;
+        let rows = self.host.scan(&self.scope, 0, self.fold.next()).await?;
+        let mut erased = Vec::new();
+        for (seq, body) in rows {
+            let event: Event =
+                serde_json::from_str(&body).map_err(|error| BoardError::Corrupt {
+                    seq,
+                    detail: error.to_string(),
+                })?;
+            if self.fold.names(task, &event.op) {
+                let forgotten = Event {
+                    op: Op::Forgotten {},
+                    ..event
+                };
+                let body =
+                    serde_json::to_string(&forgotten).map_err(|error| BoardError::Corrupt {
+                        seq,
+                        detail: error.to_string(),
+                    })?;
+                erased.push((seq, body));
+            }
+        }
+        if erased.is_empty() {
+            return Ok(0);
+        }
+        let compaction = Compaction {
+            archived: &erased,
+            dropped: 0..0,
+            superseded: &[],
+        };
+        self.host
+            .append_compacting(&self.scope, &[], compaction)
+            .await?;
+        let rows = self.host.load(&self.scope).await?;
+        let kept = erased.iter().any(|erased| !rows.contains(erased));
+        if kept {
+            return Err(BoardError::Store(StoreError::NotCommitted(format!(
+                "the host of board scope {} rewrites no rows, so task {task} is not forgotten",
+                self.scope
+            ))));
+        }
+        let mut fold = Fold::new();
+        fold.set_retain(self.fold.retain().cloned());
+        let labels: Vec<&str> = self.fold.kept_labels().iter().map(String::as_str).collect();
+        fold.keep_labels(&labels);
+        self.fold = fold;
+        self.fold_rows(rows)?;
+        self.minted = self.minted.max(self.fold.minted(&self.writer));
+        let checkpointed = match self.host.checkpoint(&self.scope) {
+            Some(read) => read.await?.is_some(),
+            None => false,
+        };
+        if checkpointed && !self.checkpoint().await? {
+            return Err(BoardError::Store(StoreError::NotCommitted(format!(
+                "board scope {} keeps a checkpoint that still holds task {task}",
+                self.scope
+            ))));
+        }
+        Ok(erased.len())
     }
 
     pub async fn submit(&mut self, at_ms: u64, op: Op) -> Result<Applied, BoardError> {

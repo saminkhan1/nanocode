@@ -30,3 +30,10 @@ workspace = true
 test = false
 doctest = false
 bench = false
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+nanocode-executor.workspace = true
+nanocode-store-sqlite.workspace = true
+
+[[test]]
+name = "forget"
