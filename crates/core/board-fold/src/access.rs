@@ -443,7 +443,7 @@ impl Fold {
             return Ok(());
         }
         match op {
-            Op::Charter {} => Ok(()),
+            Op::Charter {} | Op::Forgotten {} => Ok(()),
             Op::Epoch { .. } => access.need(&actor, "*", Can::Manage),
             Op::TextLimit { .. } if mutated(Mutation::TextLimitUnmanaged) => Ok(()),
             Op::TextLimit { .. } => access.need(&actor, "*", Can::Manage),
