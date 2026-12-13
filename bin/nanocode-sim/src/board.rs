@@ -1672,7 +1672,8 @@ impl Reference {
             | Op::Revoke { .. }
             | Op::Epoch { .. }
             | Op::Charter {}
-            | Op::TextLimit { .. } => true,
+            | Op::TextLimit { .. }
+            | Op::Forgotten {} => true,
             Op::Say { .. } => false,
             Op::Watch(_) | Op::Steer(_) => false,
         }

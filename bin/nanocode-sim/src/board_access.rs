@@ -722,6 +722,7 @@ impl Gate {
         let read = |task: &TaskId| self.can(by, &task.0, Can::Read);
         match op {
             Op::Charter {} => false,
+            Op::Forgotten {} => true,
             Op::Epoch { .. } | Op::TextLimit { .. } => self.can(by, "*", Can::Manage),
             Op::Post { task } => {
                 task.parent.iter().chain(&task.needs).all(read)
