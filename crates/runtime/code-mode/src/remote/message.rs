@@ -510,9 +510,17 @@ where
     let answered = Arc::new(AtomicU64::new(0));
     let (replies, pong) = (writer.clone(), Arc::clone(&answered));
     let (tx, rx) = mpsc::unbounded_channel::<Received>();
+    // The reader holds the socket's read half, so it stops once the heartbeat is dropped (the serving task ended or
+    // was aborted): with both halves gone the socket closes, and the peer sees it.
+    let (reading, mut stopped) = oneshot::channel::<()>();
     nanocode_platform::spawn_task(async move {
         let mut stream = std::pin::pin!(stream);
-        while let Some(item) = stream.next().await {
+        loop {
+            let next = nanocode_sync::select! {
+                item = stream.next() => item,
+                _ = &mut stopped => None,
+            };
+            let Some(item) = next else { break };
             let message = item.map(classify).map_err(drop);
             match message {
                 Ok(SocketMessage::Text(text)) => match decoder.as_ref() {
@@ -567,6 +575,7 @@ where
     });
     let link = MessageLink::from_channel(rx, writer.clone(), max_frame_bytes, resumes);
     let heartbeat = async move {
+        let _reading = reading;
         let mut heartbeat = nanocode_platform::interval(interval);
         loop {
             heartbeat.tick().await;
