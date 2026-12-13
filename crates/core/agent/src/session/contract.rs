@@ -66,6 +66,12 @@ impl Lineage {
     }
 
     #[must_use]
+    pub fn environment(&self, session_id: &str) -> nanocode_home::SessionEnvironment {
+        nanocode_home::SessionEnvironment::new(session_id, &self.root_session_id)
+            .with_parent_session_id(self.parent_session_id.as_deref())
+    }
+
+    #[must_use]
     pub fn child_of(parent: &Self, parent_session_id: impl Into<String>, origin: Origin) -> Self {
         Self {
             root_session_id: parent.root_session_id.clone(),

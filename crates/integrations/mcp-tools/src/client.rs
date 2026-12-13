@@ -306,6 +306,7 @@ struct HttpConnect<'a> {
     headers: &'a std::collections::BTreeMap<String, SecretSource>,
     oauth_store: Option<Arc<dyn McpOAuthStore>>,
     oauth_metadata: Arc<OAuthMetadataCache>,
+    sender: Option<&'a Arc<dyn nanocode_http::layer::Sender>>,
     parent: &'a Span,
 }
 
@@ -378,6 +379,7 @@ pub(crate) async fn connect(
     session: Option<&crate::SessionEnvironment>,
     oauth_store: Option<Arc<dyn McpOAuthStore>>,
     oauth_metadata: Arc<OAuthMetadataCache>,
+    sender: Option<&Arc<dyn nanocode_http::layer::Sender>>,
     parent: &Span,
 ) -> Result<ConnectedServer, McpServerError> {
     let (transport_name, auth_mode) = match &server.transport {
@@ -449,6 +451,7 @@ pub(crate) async fn connect(
                 headers,
                 oauth_store,
                 oauth_metadata,
+                sender,
                 parent: &span,
             })
             .await
@@ -480,6 +483,7 @@ async fn connect_http(input: HttpConnect<'_>) -> Result<ConnectedServer, McpServ
         headers,
         oauth_store,
         oauth_metadata,
+        sender,
         parent,
     } = input;
     if url.trim().is_empty() {
@@ -487,6 +491,37 @@ async fn connect_http(input: HttpConnect<'_>) -> Result<ConnectedServer, McpServ
     }
     let default_headers = resolve_http_headers(headers)?;
     streamable_http::validate_custom_headers(default_headers.keys())?;
+    if let Some(sender) = sender {
+        let auth = match (bearer, source) {
+            (Some(bearer), _) => {
+                let token = bearer.resolve()?;
+                if token.trim().is_empty() {
+                    return Err("resolved bearer token must not be empty".to_owned().into());
+                }
+                HttpAuth::Bearer(token)
+            }
+            (None, Some(source)) => HttpAuth::Source(source),
+            (None, None) if oauth_store.is_some() => {
+                return Err(format!(
+                    "MCP server `{server_name}` sends through McpBuilder::http_sender, which authenticates with a bearer token or source, not the OAuth store"
+                )
+                .into());
+            }
+            (None, None) => HttpAuth::None,
+        };
+        let (session, outgoing, inbound): (Session, Outgoing, Inbound) = Session::new();
+        streamable_http::spawn_with_sender_options(
+            url.to_owned(),
+            Arc::clone(sender),
+            default_headers,
+            auth,
+            server.http,
+            outgoing,
+            inbound,
+        );
+        let session = connect_session(server, session, parent).await?;
+        return finish_startup(server, session, None, parent).await;
+    }
     let replays_plaintext_proxy_credentials = default_headers.contains_key(PROXY_AUTHORIZATION);
     nanocode_tls::install_default_rustls_crypto_provider();
     let mut http_client = nanocode_http::Client::builder();

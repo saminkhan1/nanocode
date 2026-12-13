@@ -71,6 +71,7 @@ pub(crate) struct ToolRegistry {
     pub(super) policies: Vec<Arc<dyn crate::CodeModeToolPolicy>>,
     pub(super) hand_calls: Option<Arc<dyn crate::embedded::HandCalls>>,
     pub(super) hand_authorizer: Option<Arc<dyn HandAuthorizer>>,
+    pub(super) effect_gate: Option<Arc<dyn crate::effects::EffectGate>>,
     nested_gate: Arc<super::admission::AdmissionGate>,
     excluded_code_tools: HashSet<String>,
     held: Arc<HeldMetadata>,
@@ -309,6 +310,32 @@ impl ToolRegistry {
         input: Value,
         context: ToolContext<'_>,
     ) -> ToolOutput {
+        let call_id = context.call_id();
+        let output = self.dispatch_nested(name, input, context).await;
+        self.gated_nested(call_id, name, output).await
+    }
+
+    /// A nested call's output as its cell gets it, whether the call ran or was recovered: the gate sees it
+    /// (`after_nested`) and may replace it (`project`) before the cell reads it.
+    async fn gated_nested(&self, call_id: &str, name: &str, output: ToolOutput) -> ToolOutput {
+        match &self.effect_gate {
+            Some(gate)
+                if gate.effect(name).needs_row()
+                    && !crate::sim::mutated(crate::sim::Mutation::NestedSkipsAfter) =>
+            {
+                gate.after_nested(call_id, &output).await;
+                crate::effects::projected(gate, call_id, name, output).await
+            }
+            _ => output,
+        }
+    }
+
+    async fn dispatch_nested(
+        &self,
+        name: &str,
+        input: Value,
+        context: ToolContext<'_>,
+    ) -> ToolOutput {
         let trace_content = nanocode_trace::enabled!(
             target: "nanocode_code_mode",
             nanocode_trace::Level::INFO
@@ -500,7 +527,23 @@ impl ToolRegistry {
         }
     }
 
+    /// A nested call that was running when its cell's host went away, recovered (from its hand, tool or provider)
+    /// and gated like one that ran, so a recovered cell never reads output the gate would withhold.
     fn recover_nested<'a>(
+        &'a self,
+        name: &'a str,
+        input: Value,
+        context: ToolContext<'a>,
+    ) -> Option<crate::embedded::HostFuture<'a, Option<ToolOutput>>> {
+        let call_id = context.call_id();
+        let recovered = self.recover_nested_raw(name, input, context)?;
+        Some(Box::pin(async move {
+            let output = recovered.await?;
+            Some(self.gated_nested(call_id, name, output).await)
+        }))
+    }
+
+    fn recover_nested_raw<'a>(
         &'a self,
         name: &'a str,
         input: Value,
@@ -702,6 +745,7 @@ impl ToolRegistry {
             policies: Vec::new(),
             hand_calls: None,
             hand_authorizer: None,
+            effect_gate: None,
             nested_gate: Arc::default(),
             excluded_code_tools: HashSet::new(),
             held: Arc::default(),

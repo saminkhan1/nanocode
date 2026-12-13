@@ -88,6 +88,10 @@ enum Command {
         state_id: String,
         result: oneshot::Sender<Result<(), StoreError>>,
     },
+    DeleteState {
+        state_id: String,
+        result: oneshot::Sender<Result<bool, StoreError>>,
+    },
     PutRecords {
         state_id: String,
         records: Vec<crate::StoreRecord>,
@@ -1412,6 +1416,9 @@ fn run<'a>(
                 Command::CollectUnreachable { state_id, result } => {
                     drop(result.send(store.collect_unreachable(&state_id).await));
                 }
+                Command::DeleteState { state_id, result } => {
+                    drop(result.send(store.delete_state(&state_id).await));
+                }
                 Command::PutRecords {
                     state_id,
                     records,
@@ -1887,6 +1894,32 @@ impl StateStore for SharedStore {
             self.commands
                 .send(StoreRequest {
                     command: Command::CollectUnreachable {
+                        state_id: state_id.to_owned(),
+                        result,
+                    },
+                    span,
+                    queued: nanocode_platform::now(),
+                })
+                .map_err(|_| stopped())?;
+            receiver.await.map_err(|_| stopped())?
+        })
+    }
+
+    fn delete_state<'a>(
+        &'a mut self,
+        state_id: &'a str,
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        let span = nanocode_trace::info_span!(
+            "durability.store",
+            operation = "delete_state",
+            state.id = state_id,
+            queue.duration_ms = nanocode_trace::field::Empty
+        );
+        Box::pin(async move {
+            let (result, receiver) = oneshot::channel();
+            self.commands
+                .send(StoreRequest {
+                    command: Command::DeleteState {
                         state_id: state_id.to_owned(),
                         result,
                     },

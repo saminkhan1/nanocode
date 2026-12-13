@@ -180,6 +180,9 @@ pub enum Op {
     },
     Watch(watch::Step),
     Steer(steer::SteerOp),
+    /// A write `Board::forget` erased: its row keeps the event's id, writer and time, so a retry of the write is still
+    /// answered by this row, and folds as nothing.
+    Forgotten {},
 }
 
 impl Op {
@@ -204,7 +207,8 @@ impl Op {
             | Self::Charter {}
             | Self::TextLimit { .. }
             | Self::Say { .. }
-            | Self::Watch(_) => None,
+            | Self::Watch(_)
+            | Self::Forgotten {} => None,
         }
     }
 }
@@ -710,7 +714,7 @@ impl Fold {
             Op::Grant { .. } | Op::Revoke { .. } | Op::Charter {} | Op::TextLimit { .. } => Ok(()),
             Op::Tasks(op) => self.check_tasks(at_ms, op),
             Op::Sync { sync } => self.check_sync(sync),
-            Op::Say { .. } => Ok(()),
+            Op::Say { .. } | Op::Forgotten {} => Ok(()),
             Op::Watch(step) => self.check_step(at_ms, step),
             Op::Steer(op) => self.check_steer(op),
         }
@@ -1124,7 +1128,8 @@ impl Fold {
             | Op::Epoch { .. }
             | Op::Charter {}
             | Op::TextLimit { .. }
-            | Op::Watch(_) => return,
+            | Op::Watch(_)
+            | Op::Forgotten {} => return,
             Op::Tasks(op) => {
                 self.steer(seq, event, op);
                 return;

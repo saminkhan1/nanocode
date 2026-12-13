@@ -911,6 +911,28 @@ const GROUP_HEADS_PG: &str = "WITH commits AS (SELECT * FROM json_to_recordset($
 const GROUP_REVIVE_PG: &str = "UPDATE records SET orphaned = NULL FROM (SELECT DISTINCT staged.key FROM json_to_recordset($1::text::json) AS commits (state text, owner text, fence text, revision text, keys json) CROSS JOIN LATERAL json_array_elements_text(commits.keys) AS staged (key) JOIN owners ON owners.id = commits.state AND owners.owner = commits.owner AND owners.fence = commits.fence AND owners.revision = commits.revision ORDER BY staged.key) AS landed WHERE records.key = landed.key AND records.orphaned IS NOT NULL";
 const GROUP_RECORDS_PG: &str = "INSERT INTO records (key, value, holder) SELECT DISTINCT ON (staged.key) staged.key, staged.value, commits.state FROM json_to_recordset($1::text::json) AS commits (state text, owner text, fence text, revision text, records json) CROSS JOIN LATERAL json_to_recordset(commits.records) AS staged (key text, value text) JOIN owners ON owners.id = commits.state AND owners.owner = commits.owner AND owners.fence = commits.fence AND owners.revision = commits.revision ORDER BY staged.key, commits.state ON CONFLICT (key) DO NOTHING";
 const GROUP_HOLDS_PG: &str = "INSERT INTO state_records (record, state_id) SELECT records.id, commits.state FROM json_to_recordset($1::text::json) AS commits (state text, owner text, fence text, revision text, keys json) CROSS JOIN LATERAL json_array_elements_text(commits.keys) AS staged (key) JOIN owners ON owners.id = commits.state AND owners.owner = commits.owner AND owners.fence = commits.fence AND owners.revision = commits.revision JOIN records ON records.key = staged.key WHERE records.holder IS DISTINCT FROM commits.state ON CONFLICT DO NOTHING";
+const DELETE_STATE: [Dialects; 5] = [
+    [
+        "DELETE FROM records WHERE (holder = ?1 OR id IN (SELECT record FROM state_records WHERE state_id = ?1)) AND (holder IS NULL OR holder = ?1) AND NOT EXISTS (SELECT 1 FROM state_records WHERE state_records.record = records.id AND state_records.state_id <> ?1) RETURNING id",
+        "DELETE FROM records WHERE (holder = $1::text OR id IN (SELECT record FROM state_records WHERE state_id = $1::text)) AND (holder IS NULL OR holder = $1::text) AND NOT EXISTS (SELECT 1 FROM state_records WHERE state_records.record = records.id AND state_records.state_id <> $1::text) RETURNING CAST(id AS TEXT)",
+    ],
+    [
+        "UPDATE records SET holder = NULL WHERE holder = ?1 RETURNING id",
+        "UPDATE records SET holder = NULL WHERE holder = $1::text RETURNING CAST(id AS TEXT)",
+    ],
+    [
+        "DELETE FROM state_records WHERE state_id = ?1 RETURNING record",
+        "DELETE FROM state_records WHERE state_id = $1::text RETURNING CAST(record AS TEXT)",
+    ],
+    [
+        "DELETE FROM owners WHERE id = ?1 RETURNING id",
+        "DELETE FROM owners WHERE id = $1::text RETURNING id",
+    ],
+    [
+        "DELETE FROM states WHERE id = ?1 RETURNING id",
+        "DELETE FROM states WHERE id = $1::text RETURNING id",
+    ],
+];
 const PUT_REVIVE: Dialects = [
     "UPDATE records SET orphaned = NULL WHERE key IN (SELECT value FROM json_each(?1)) AND orphaned IS NOT NULL",
     "UPDATE records SET orphaned = NULL FROM (SELECT staged.key FROM jsonb_array_elements_text($1::text::jsonb) AS staged (key) ORDER BY staged.key) AS staged WHERE records.key = staged.key AND records.orphaned IS NOT NULL",
@@ -1530,6 +1552,16 @@ impl<H: Sql + ?Sized> SqlStore<H> {
         names(&self.query("list_states", &STATES, vec![&limit]).await?)
     }
 
+    async fn delete(&mut self, state_id: &str) -> Result<bool, StoreError> {
+        let dialect = self.host.dialect();
+        let statements = DELETE_STATE
+            .iter()
+            .map(|sql| statement(dialect, sql, vec![state_id]))
+            .collect();
+        let deleted = self.transaction("delete_state", statements).await?;
+        Ok(deleted.iter().any(|rows| !rows.is_empty()))
+    }
+
     async fn record_keys(&mut self, state_id: &str) -> Result<Vec<String>, StoreError> {
         names(
             &self
@@ -2084,6 +2116,13 @@ impl<H: Sql + ?Sized> StateStore for SqlStore<H> {
         state_id: &'a str,
     ) -> StoreFuture<'a, Result<Vec<String>, StoreError>> {
         Box::pin(self.record_keys(state_id))
+    }
+
+    fn delete_state<'a>(
+        &'a mut self,
+        state_id: &'a str,
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(self.delete(state_id))
     }
 
     fn owner<'a>(

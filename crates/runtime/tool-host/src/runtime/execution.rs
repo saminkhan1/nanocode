@@ -3,7 +3,9 @@ use crate::embedded::{CodeModeHost, CodeModeHostError};
 use nanocode_code_mode::remote::{CodeModeExecutors, HandRoute, Placement};
 use nanocode_sync::Atom;
 
-use crate::effects::{Deferred, ended};
+use crate::effects::{
+    Deferred, EXEC, HeldPartials, NOTICE, WAIT, ended, projected, projected_cell, projected_text,
+};
 
 pub struct ToolRuntime {
     inner: Runtime,
@@ -21,6 +23,7 @@ enum Runtime {
 #[derive(Clone)]
 pub struct ToolRuntimeControl {
     inner: RuntimeControl,
+    effect_gate: Option<Arc<dyn crate::effects::EffectGate>>,
 }
 
 #[derive(Clone)]
@@ -141,6 +144,7 @@ impl ToolRuntime {
                 Runtime::Native(runtime) => RuntimeControl::Native(runtime.control()),
                 Runtime::Host(runtime) => RuntimeControl::Host(runtime.control()),
             },
+            effect_gate: self.effect_gate.clone(),
         }
     }
 
@@ -264,11 +268,13 @@ impl ToolRuntime {
             let deferred = self.deferred(context, source);
             let hook = deferred.as_ref().map(Deferred::hook);
             let context = context.with_cell_gate(hook.as_ref());
-            let execution = match &self.inner {
+            let mut execution = match &self.inner {
                 Runtime::Native(runtime) => runtime.execute_code(source, context).await,
                 Runtime::Host(runtime) => runtime.execute_code(source, context).await,
             };
             ended(deferred.as_deref(), &execution).await;
+            let gate = self.effect_gate.as_ref();
+            projected_cell(gate, context.call_id(), EXEC, execution.as_mut().ok()).await;
             execution
         })
     }
@@ -288,7 +294,7 @@ impl ToolRuntime {
             let deferred = self.deferred(context, source);
             let hook = deferred.as_ref().map(Deferred::hook);
             let context = context.with_cell_gate(hook.as_ref());
-            let execution = match &self.inner {
+            let mut execution = match &self.inner {
                 Runtime::Native(runtime) => {
                     runtime
                         .execute_code_with_updates(source, context, observer)
@@ -301,6 +307,8 @@ impl ToolRuntime {
                 }
             };
             ended(deferred.as_deref(), &execution).await;
+            let gate = self.effect_gate.as_ref();
+            projected_cell(gate, context.call_id(), EXEC, execution.as_mut().ok()).await;
             execution
         })
     }
@@ -317,12 +325,15 @@ impl ToolRuntime {
         Box::pin(async move {
             self.barrier().await?;
             let deferred = self.deferred(context.as_context(), source);
+            let call_id = context.as_context().call_id().to_owned();
             let context = context.with_cell_gate(deferred.as_ref().map(Deferred::hook));
-            let execution = match &self.inner {
+            let mut execution = match &self.inner {
                 Runtime::Native(runtime) => runtime.execute_code_owned(source, context).await,
                 Runtime::Host(runtime) => runtime.execute_code_owned(source, context).await,
             };
             ended(deferred.as_deref(), &execution).await;
+            let gate = self.effect_gate.as_ref();
+            projected_cell(gate, &call_id, EXEC, execution.as_mut().ok()).await;
             execution
         })
     }
@@ -340,8 +351,9 @@ impl ToolRuntime {
         Box::pin(async move {
             self.barrier().await?;
             let deferred = self.deferred(context.as_context(), source);
+            let call_id = context.as_context().call_id().to_owned();
             let context = context.with_cell_gate(deferred.as_ref().map(Deferred::hook));
-            let execution = match &self.inner {
+            let mut execution = match &self.inner {
                 Runtime::Native(runtime) => {
                     runtime
                         .execute_code_owned_with_updates(source, context, observer)
@@ -354,6 +366,8 @@ impl ToolRuntime {
                 }
             };
             ended(deferred.as_deref(), &execution).await;
+            let gate = self.effect_gate.as_ref();
+            projected_cell(gate, &call_id, EXEC, execution.as_mut().ok()).await;
             execution
         })
     }
@@ -369,10 +383,13 @@ impl ToolRuntime {
         let context = self.stamp(context);
         Box::pin(async move {
             self.barrier().await?;
-            match &self.inner {
+            let mut execution = match &self.inner {
                 Runtime::Native(runtime) => runtime.wait_for_code(input, context).await,
                 Runtime::Host(runtime) => runtime.wait_for_code(input, context).await,
-            }
+            };
+            let gate = self.effect_gate.as_ref();
+            projected_cell(gate, context.call_id(), WAIT, execution.as_mut().ok()).await;
+            execution
         })
     }
 
@@ -388,7 +405,7 @@ impl ToolRuntime {
         let context = self.stamp(context);
         Box::pin(async move {
             self.barrier().await?;
-            match &self.inner {
+            let mut execution = match &self.inner {
                 Runtime::Native(runtime) => {
                     runtime
                         .wait_for_code_with_updates(input, context, observer)
@@ -399,7 +416,10 @@ impl ToolRuntime {
                         .wait_for_code_with_updates(input, context, observer)
                         .await
                 }
-            }
+            };
+            let gate = self.effect_gate.as_ref();
+            projected_cell(gate, context.call_id(), WAIT, execution.as_mut().ok()).await;
+            execution
         })
     }
 
@@ -412,10 +432,19 @@ impl ToolRuntime {
     > {
         let context = self.stamp(context);
         Box::pin(async move {
-            match &self.inner {
+            let mut execution = match &self.inner {
                 Runtime::Native(runtime) => runtime.recover_code(context).await,
                 Runtime::Host(runtime) => runtime.recover_code(context).await,
-            }
+            };
+            let recovered = execution.as_mut().ok().and_then(Option::as_mut);
+            projected_cell(
+                self.effect_gate.as_ref(),
+                context.call_id(),
+                EXEC,
+                recovered,
+            )
+            .await;
+            execution
         })
     }
 
@@ -426,10 +455,16 @@ impl ToolRuntime {
     ) -> nanocode_sync::future::BoxFuture<'call, Option<ToolOutput>> {
         let context = self.stamp(context);
         Box::pin(async move {
-            match &self.inner {
+            let output = match &self.inner {
                 Runtime::Native(_) => self.recovery.as_ref()?.recover(name, context).await,
                 Runtime::Host(runtime) => runtime.recover_tool(name, context).await,
-            }
+            }?;
+            Some(match &self.effect_gate {
+                Some(gate) if gate.effect(name).needs_row() => {
+                    projected(gate, context.call_id(), name, output).await
+                }
+                _ => output,
+            })
         })
     }
 
@@ -519,21 +554,37 @@ impl ToolRuntime {
         }
     }
 
+    /// The session's background job notices from its hands, each projected like a call's output.
     pub async fn hand_notices(
         &self,
         session_id: &str,
         wait: std::time::Duration,
     ) -> Result<crate::embedded::JobNotices, crate::embedded::CodeModeHostError> {
-        match &self.inner {
+        let mut jobs = match &self.inner {
             Runtime::Native(runtime) => match &runtime.executors {
                 Some(executors) => {
                     nanocode_code_mode::embedded::CodeModeHost::notices(executors, session_id, wait)
-                        .await
+                        .await?
                 }
-                None => Ok(crate::embedded::JobNotices::default()),
+                None => crate::embedded::JobNotices::default(),
             },
-            Runtime::Host(runtime) => runtime.hand_notices(session_id, wait).await,
+            Runtime::Host(runtime) => runtime.hand_notices(session_id, wait).await?,
+        };
+        jobs.notices = self.projected_notices(session_id, jobs.notices).await;
+        Ok(jobs)
+    }
+
+    /// Background job notices a backend hands its model between calls, each projected like a call's output (as
+    /// [`NOTICE`], with the session id as its call id), so a notice the gate withholds never reaches the model.
+    pub async fn projected_notices(&self, session_id: &str, notices: Vec<String>) -> Vec<String> {
+        let Some(gate) = &self.effect_gate else {
+            return notices;
+        };
+        let mut projected = Vec::with_capacity(notices.len());
+        for notice in notices {
+            projected.push(projected_text(gate, session_id, NOTICE, notice).await);
         }
+        projected
     }
 }
 
@@ -590,15 +641,36 @@ impl ToolRuntimeControl {
         })
     }
 
+    /// Cancels the turn's cells; a cut-off cell's partial output reaches `observer` only once the gate projected it.
     pub fn cancel_turn_with_updates<'call>(
         &'call self,
         observer: &'call mut dyn CodeModeObserver,
     ) -> nanocode_sync::future::BoxFuture<'call, ()> {
         Box::pin(async move {
+            let Some(gate) = self.partials_gate() else {
+                return match &self.inner {
+                    RuntimeControl::Native(control) => {
+                        control.cancel_turn_with_updates(observer).await;
+                    }
+                    RuntimeControl::Host(control) => {
+                        control.cancel_turn_with_updates(observer).await;
+                    }
+                };
+            };
+            let mut held = HeldPartials::new(observer);
             match &self.inner {
-                RuntimeControl::Native(control) => control.cancel_turn_with_updates(observer).await,
-                RuntimeControl::Host(control) => control.cancel_turn_with_updates(observer).await,
+                RuntimeControl::Native(control) => {
+                    control.cancel_turn_with_updates(&mut held).await
+                }
+                RuntimeControl::Host(control) => control.cancel_turn_with_updates(&mut held).await,
             }
+            held.deliver(gate).await;
+        })
+    }
+
+    fn partials_gate(&self) -> Option<&Arc<dyn crate::effects::EffectGate>> {
+        self.effect_gate.as_ref().filter(|gate| {
+            gate.effect(EXEC).needs_row() && !crate::sim::mutated(crate::sim::Mutation::KeepsRaw)
         })
     }
 
@@ -611,15 +683,24 @@ impl ToolRuntimeControl {
         })
     }
 
+    /// Cancels every cell; a cut-off cell's partial output reaches `observer` only once the gate projected it.
     pub fn cancel_with_updates<'call>(
         &'call self,
         observer: &'call mut dyn CodeModeObserver,
     ) -> nanocode_sync::future::BoxFuture<'call, ()> {
         Box::pin(async move {
+            let Some(gate) = self.partials_gate() else {
+                return match &self.inner {
+                    RuntimeControl::Native(control) => control.cancel_with_updates(observer).await,
+                    RuntimeControl::Host(control) => control.cancel_with_updates(observer).await,
+                };
+            };
+            let mut held = HeldPartials::new(observer);
             match &self.inner {
-                RuntimeControl::Native(control) => control.cancel_with_updates(observer).await,
-                RuntimeControl::Host(control) => control.cancel_with_updates(observer).await,
+                RuntimeControl::Native(control) => control.cancel_with_updates(&mut held).await,
+                RuntimeControl::Host(control) => control.cancel_with_updates(&mut held).await,
             }
+            held.deliver(gate).await;
         })
     }
 }
@@ -802,6 +883,7 @@ impl NativeToolRuntime {
             .clone()
             .or_else(|| self.executors.as_ref().map(CodeModeExecutors::calls));
         registry.hand_authorizer = tools.hand_authorizer.clone();
+        registry.effect_gate = tools.effect_gate();
         self
     }
 

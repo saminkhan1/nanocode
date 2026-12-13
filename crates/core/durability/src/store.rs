@@ -895,6 +895,17 @@ pub trait StateStore: MaybeSend {
         Box::pin(async { Ok(()) })
     }
 
+    fn delete_state<'a>(
+        &'a mut self,
+        _state_id: &'a str,
+    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async {
+            Err(StoreError::NotCommitted(
+                "this store does not delete states".to_owned(),
+            ))
+        })
+    }
+
     fn commit<'a>(
         &'a mut self,
         state_id: &'a str,

@@ -10,6 +10,7 @@ mod notices;
 mod output;
 mod placement;
 mod prefix;
+mod reopen;
 mod retry;
 mod steers;
 mod streak;
@@ -128,10 +129,11 @@ pub enum AntigravityMutation {
     RetryHintKept,
     ModelRetriesKeepsStale,
     NeonAliasUnresolved,
+    ReopenDropsInstructions,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 59] = [
+    const ALL: [Self; 60] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -191,6 +193,7 @@ impl AntigravityMutation {
         Self::RetryHintKept,
         Self::ModelRetriesKeepsStale,
         Self::NeonAliasUnresolved,
+        Self::ReopenDropsInstructions,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -260,6 +263,7 @@ impl AntigravityMutation {
             Self::RetryHintKept => "antigravity_retry_hint_kept",
             Self::ModelRetriesKeepsStale => "antigravity_model_retries_keeps_stale",
             Self::NeonAliasUnresolved => "antigravity_neon_alias_unresolved",
+            Self::ReopenDropsInstructions => "antigravity_reopen_drops_instructions",
         }
     }
 
@@ -323,7 +327,8 @@ impl AntigravityMutation {
             | Self::StepsRepeat
             | Self::EnvironmentDropped
             | Self::RedispatchOnResume
-            | Self::RecoverSkipped => Production::None,
+            | Self::RecoverSkipped
+            | Self::ReopenDropsInstructions => Production::None,
         }
     }
 
@@ -416,7 +421,17 @@ impl AntigravityMutation {
             | Self::CancelAdmissionSkipsAttempt
             | Self::RetryHintKept
             | Self::ModelRetriesKeepsStale
-            | Self::NeonAliasUnresolved => Types::None,
+            | Self::NeonAliasUnresolved
+            | Self::ReopenDropsInstructions => Types::None,
+        }
+    }
+
+    const fn router(self) -> nanocode::router_sim::Mutation {
+        match self {
+            Self::ReopenDropsInstructions => {
+                nanocode::router_sim::Mutation::ReopenDropsInstructions
+            }
+            _ => nanocode::router_sim::Mutation::None,
         }
     }
 
@@ -792,7 +807,7 @@ fn refused() -> nanocode::process::ExecCommandResult {
     }
 }
 
-struct NoFiles;
+pub(crate) struct NoFiles;
 
 impl nanocode::process::FileHost for NoFiles {
     fn read<'a>(
@@ -1413,6 +1428,7 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     nanocode_types_core::sim::mutate(mutation.types_core());
     nanocode_backend_antigravity_tools::sim::mutate(mutation.tools());
     nanocode_gates::sim::mutate(mutation.gates());
+    nanocode::router_sim::mutate(mutation.router());
     let mut rng = Rng::derive(seed, "antigravity_durable cases");
     let mut stats = AntigravityStats {
         seeds: 1,
@@ -1527,6 +1543,12 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
+    let (calls, errors) = reopen::simulate(seed);
+    stats.cases += 1;
+    stats.epochs += 2;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
     let (calls, errors) = clearing::simulate(seed);
     stats.cases += 2;
     stats.epochs += 2;
@@ -1562,6 +1584,7 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     nanocode_types_core::sim::mutate(nanocode_types_core::sim::Mutation::None);
     nanocode_backend_antigravity_tools::sim::mutate(ToolsMutation::None);
     nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
+    nanocode::router_sim::mutate(nanocode::router_sim::Mutation::None);
     Outcome {
         digest,
         stats,
