@@ -3652,8 +3652,9 @@ impl ClaudeClient {
             }
             if !response.status().is_success() {
                 let status = response.status().as_u16();
-                // A plan limit, or a rate limit whose retry-after is past nanocode's patience, is final, as Claude
-                // Code treats both: retried, it would only hold the turn (and the clones sharing its admission).
+                // A plan limit (as Claude Code reads one), or a rate limit whose retry-after is past nanocode's
+                // patience (which the retry loop already gives up on at once), is final: left retryable, a durable
+                // turn keeps the attempt pending and the clones sharing its admission wait out the retry-after.
                 let (retry_after, should_retry) = if pool::plan_limit(status, response.headers()) {
                     (pool::throttle_wait(response.headers()), Some(false))
                 } else {
