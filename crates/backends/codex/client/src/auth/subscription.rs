@@ -689,6 +689,12 @@ impl ChatGptSubscription {
             .is_some_and(|expiry| expiry <= unix_millis().saturating_add(REFRESH_EARLY_MILLIS))
         {
             if let Err(error) = self.refresh_if_current(credential.generation).await {
+                // An expired token the provider refused to refresh for good is a sign-in to redo, not a credential.
+                if matches!(error, ChatGptSubscriptionError::LoginRequired(_))
+                    && credential.expires_at.is_some_and(|expiry| expiry <= unix_millis())
+                {
+                    return Err(error);
+                }
                 nanocode_trace::warn!(error = %error, "proactive ChatGPT token refresh failed");
             }
             let refreshed = self
@@ -709,7 +715,7 @@ impl ChatGptSubscription {
         let subscription = self.clone();
         self.inner
             .refreshing
-            .run(|| async move { subscription.refresh_generation(rejected_generation).await })
+            .run_detached(|| async move { subscription.refresh_generation(rejected_generation).await })
             .await
     }
 
@@ -1122,6 +1128,12 @@ fn unix_millis() -> i64 {
 
 fn host_error(error: SubscriptionHostError) -> ChatGptSubscriptionError {
     ChatGptSubscriptionError::Host(error.detail)
+}
+
+impl From<ChatGptSubscriptionError> for OpenAiAuthError {
+    fn from(error: ChatGptSubscriptionError) -> Self {
+        auth_error(error)
+    }
 }
 
 fn auth_error(error: ChatGptSubscriptionError) -> OpenAiAuthError {

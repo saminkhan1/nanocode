@@ -843,7 +843,7 @@ impl ClaudeSubscription {
         let subscription = self.clone();
         self.inner
             .resolving
-            .run(|| async move { subscription.resolve_loaded(None).await })
+            .run_detached(|| async move { subscription.resolve_loaded(None).await })
             .await
     }
 
