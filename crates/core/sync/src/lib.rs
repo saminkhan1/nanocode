@@ -374,25 +374,25 @@ struct Flight<T> {
 }
 
 pub struct SingleFlight<T> {
-    running: SwapOption<Flight<T>>,
+    running: Arc<SwapOption<Flight<T>>>,
 }
 
 impl<T> Default for SingleFlight<T> {
     fn default() -> Self {
         Self {
-            running: SwapOption::empty(),
+            running: Arc::new(SwapOption::empty()),
         }
     }
 }
 
-struct Leading<'a, T> {
-    owner: &'a SingleFlight<T>,
+struct Leading<T> {
+    running: Arc<SwapOption<Flight<T>>>,
     flight: Arc<Flight<T>>,
 }
 
-impl<T> Drop for Leading<'_, T> {
+impl<T> Drop for Leading<T> {
     fn drop(&mut self) {
-        self.owner.running.rcu(|running| match running {
+        self.running.rcu(|running| match running {
             Some(current) if Arc::ptr_eq(current, &self.flight) => None,
             other => other.clone(),
         });
@@ -426,13 +426,57 @@ impl<T: Clone> SingleFlight<T> {
                 continue;
             };
             let leading = Leading {
-                owner: self,
+                running: Arc::clone(&self.running),
                 flight: Arc::clone(&flight),
             };
             let outcome = start().await;
             flight.result.store(Some(Arc::new(outcome.clone())));
             drop(leading);
             return outcome;
+        }
+    }
+
+    /// `run`, with the flight on a task of its own: a caller that stops waiting never cancels it, so what it was
+    /// doing (a token exchange, say) finishes, and its result reaches every caller still waiting. A waiter starts a
+    /// flight of its own only after one that ended without a result (it panicked, or its runtime stopped).
+    pub async fn run_detached<F, Fut>(&self, start: F) -> T
+    where
+        T: nanocode_platform::MaybeSend + nanocode_platform::MaybeSync + 'static,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = T> + nanocode_platform::MaybeSend + 'static,
+    {
+        let mut start = Some(start);
+        loop {
+            let flight = Arc::new(Flight {
+                done: Signal::new(),
+                result: SwapOption::empty(),
+            });
+            let previous = self
+                .running
+                .rcu(|running| running.clone().or_else(|| Some(Arc::clone(&flight))));
+            let running = match previous {
+                Some(running) => running,
+                None => {
+                    let Some(start) = start.take() else {
+                        panic!("a detached single flight this caller started ended without a result");
+                    };
+                    let leading = Leading {
+                        running: Arc::clone(&self.running),
+                        flight: Arc::clone(&flight),
+                    };
+                    let work = start();
+                    nanocode_platform::spawn(async move {
+                        let outcome = work.await;
+                        leading.flight.result.store(Some(Arc::new(outcome)));
+                        drop(leading);
+                    });
+                    flight
+                }
+            };
+            running.done.wait().await;
+            if let Some(result) = running.result.load_full() {
+                return T::clone(&result);
+            }
         }
     }
 }
