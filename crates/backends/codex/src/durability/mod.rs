@@ -396,6 +396,13 @@ impl ExecutionPolicy for DurableExecution {
             }
             let owner = &self.owner;
             match owner.recover_failure(operation_id).await {
+                // The failure the journal settled is this one: its own error keeps what the provider said (status,
+                // type), which the journal's text alone does not.
+                Ok(Some(OperationStatus::Failed { error: recorded, .. }))
+                    if recorded == error.to_string() =>
+                {
+                    error
+                }
                 Ok(Some(OperationStatus::Failed { error, .. })) => {
                     NanocodeError::ReplayedExecutionFailed(error)
                 }
