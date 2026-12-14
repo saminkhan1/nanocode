@@ -14,18 +14,21 @@ pub(crate) fn credential(headers: &HeaderMap) -> Option<&HeaderValue> {
         .filter(|value| !value.is_empty())
 }
 
-/// A subscription's plan limit: a 429 naming the unified window (five-hour, weekly) or the extra usage it ran out of.
-/// Claude Code never retries one on a Pro or Max plan (its `x-should-retry: true` means hours later), and ends the
-/// request with the reset this response names.
+/// A subscription's plan limit: a 429 whose unified limiter rejected it, or that names the unified window (five-hour,
+/// weekly) or the extra usage it ran out of. Claude Code never retries one on a Pro or Max plan (its
+/// `x-should-retry: true` means hours later), and ends the request with the reset this response names.
 pub(crate) fn plan_limit(status: u16, response: &HeaderMap) -> bool {
     status == 429
-        && [
-            "anthropic-ratelimit-unified-representative-claim",
-            "anthropic-ratelimit-unified-overage-status",
-            "anthropic-ratelimit-unified-overage-disabled-reason",
-        ]
-        .into_iter()
-        .any(|name| response.contains_key(name))
+        && (response
+            .get("anthropic-ratelimit-unified-status")
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"rejected"))
+            || [
+                "anthropic-ratelimit-unified-representative-claim",
+                "anthropic-ratelimit-unified-overage-status",
+                "anthropic-ratelimit-unified-overage-disabled-reason",
+            ]
+            .into_iter()
+            .any(|name| response.contains_key(name)))
 }
 
 pub(crate) fn throttle_wait(response: &HeaderMap) -> Option<Duration> {
