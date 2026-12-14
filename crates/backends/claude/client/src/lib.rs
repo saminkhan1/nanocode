@@ -3465,8 +3465,10 @@ impl ClaudeClient {
         let posted = self.post_admitted(wire, hedge).await;
         match &posted {
             Ok(_) => permit.accepted(),
+            // A clone's next request waits out only a retry-after nanocode would wait for itself: a final refusal's
+            // (a plan limit's reset, hours away) would hold a later turn that long.
             Err(error @ ClaudeError::Http { retry_after, .. }) if error.is_throttled() => {
-                permit.throttled(*retry_after);
+                permit.throttled(retry_after.filter(|_| error.is_transient()));
             }
             Err(_) => drop(permit),
         }
@@ -3699,8 +3701,17 @@ impl ClaudeClient {
             }
             if !response.status().is_success() {
                 let status = response.status().as_u16();
-                let retry_after = retry_after(response.headers());
-                let should_retry = retry::should_retry(response.headers());
+                // A plan limit, or a rate limit whose retry-after is past nanocode's patience, is final, as Claude
+                // Code treats both: retried, it would only hold the turn (and the clones sharing its admission).
+                let (retry_after, should_retry) = if pool::plan_limit(status, response.headers()) {
+                    (pool::throttle_wait(response.headers()), Some(false))
+                } else {
+                    let retry_after = retry_after(response.headers());
+                    let too_long = matches!(status, 429 | 529)
+                        && retry_after.is_some_and(|delay| delay > retry::PATIENCE);
+                    let should_retry = retry::should_retry(response.headers());
+                    (retry_after, if too_long { Some(false) } else { should_retry })
+                };
                 let from_anthropic = response
                     .headers()
                     .get("request-id")
