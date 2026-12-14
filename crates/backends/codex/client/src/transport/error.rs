@@ -386,7 +386,10 @@ impl ResponsesError {
         };
     }
 
-    pub(crate) fn throttled_for(&self) -> Option<Option<std::time::Duration>> {
+    /// `Some` when the provider throttled this request (an HTTP 429, or a usage or rate limit named in the stream),
+    /// with when the limit resets if it said; `None` for any other failure.
+    #[must_use]
+    pub fn throttled_for(&self) -> Option<Option<std::time::Duration>> {
         let hinted = self.retry_after().map(RetryAfter::remaining_delay);
         match self {
             Self::HttpRejected {
