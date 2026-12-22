@@ -111,6 +111,7 @@ pub struct SessionConfig {
     pub mode: DesktopMode,
     pub policy: Option<Policy>,
     pub lease_idle: Duration,
+    pub allow_sensitive: bool,
 }
 
 impl Default for SessionConfig {
@@ -119,6 +120,7 @@ impl Default for SessionConfig {
             mode: DesktopMode::Interactive,
             policy: None,
             lease_idle: Duration::from_secs(180),
+            allow_sensitive: false,
         }
     }
 }
@@ -161,6 +163,9 @@ impl DesktopSession {
         leases: Arc<Atom<Leases>>,
         config: SessionConfig,
     ) -> Self {
+        if config.allow_sensitive {
+            gate.set_allow_sensitive(true);
+        }
         Self::with_shared_mode(
             gate,
             hud,
@@ -1167,7 +1172,7 @@ impl Server {
     }
 
     pub async fn start_with(_label: &str, config: SessionConfig) -> Result<Self, String> {
-        let gate = Arc::new(ControlGate::new());
+        let gate = Arc::new(ControlGate::new().with_allow_sensitive(config.allow_sensitive));
         let hud = Arc::new(LiveHud::new());
         let leases = Arc::new(Atom::new(Leases::new(config.lease_idle)));
         let mode = Arc::new(Atom::new(config.mode));

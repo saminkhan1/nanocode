@@ -42,3 +42,6 @@ result_large_err = "allow"
 test = false
 doctest = false
 bench = false
+
+[[test]]
+name = "computer_config"

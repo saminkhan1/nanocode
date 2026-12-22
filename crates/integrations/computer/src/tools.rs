@@ -9,7 +9,7 @@ use nanocode_tool_contracts::{
     Tool, ToolContext, ToolDefinition, ToolError, ToolInput, ToolResult, json_schema,
 };
 #[cfg(unix)]
-use nanocode_tool_contracts::{ToolOutput, ToolOutputContent};
+use nanocode_tool_contracts::{ToolOutput, ToolOutputBody, ToolOutputContent};
 #[cfg(unix)]
 use nanocode_types::ImageDetail;
 #[cfg(unix)]
@@ -24,6 +24,8 @@ pub struct ComputerConfig {
     pub mode: DesktopMode,
     pub policy: Option<Policy>,
     pub lease_idle: Duration,
+    pub allow_sensitive: bool,
+    pub screenshots: bool,
 }
 
 impl Default for ComputerConfig {
@@ -33,6 +35,8 @@ impl Default for ComputerConfig {
             mode: DesktopMode::Interactive,
             policy: None,
             lease_idle: Duration::from_secs(180),
+            allow_sensitive: false,
+            screenshots: true,
         }
     }
 }
@@ -70,6 +74,18 @@ impl ComputerConfig {
     }
 
     #[must_use]
+    pub const fn allow_sensitive(mut self, allow: bool) -> Self {
+        self.allow_sensitive = allow;
+        self
+    }
+
+    #[must_use]
+    pub const fn screenshots(mut self, enabled: bool) -> Self {
+        self.screenshots = enabled;
+        self
+    }
+
+    #[must_use]
     pub fn unavailable(&self) -> Option<String> {
         #[cfg(unix)]
         if Browsers::detect(self).is_some() {
@@ -89,6 +105,8 @@ pub struct ComputerTools {
     browsers: Option<Browsers>,
     #[cfg(target_os = "macos")]
     server: Arc<crate::embedded::Server>,
+    #[cfg(target_os = "macos")]
+    screenshots: bool,
 }
 
 impl ComputerTools {
@@ -101,6 +119,7 @@ impl ComputerTools {
                 mode: config.mode,
                 policy: config.policy,
                 lease_idle: config.lease_idle,
+                allow_sensitive: config.allow_sensitive,
             };
             let server = crate::embedded::Server::start_with("in-process", session_config)
                 .await
@@ -108,6 +127,7 @@ impl ComputerTools {
             Ok(Self {
                 browsers,
                 server: Arc::new(server),
+                screenshots: config.screenshots,
             })
         }
         #[cfg(not(target_os = "macos"))]
@@ -160,6 +180,8 @@ impl ComputerTools {
             kind,
             #[cfg(target_os = "macos")]
             server: Arc::clone(&self.server),
+            #[cfg(target_os = "macos")]
+            screenshots: self.screenshots,
         })
     }
 }
@@ -177,11 +199,101 @@ pub struct DesktopTool {
     kind: ToolKind,
     #[cfg(target_os = "macos")]
     server: Arc<crate::embedded::Server>,
+    #[cfg(target_os = "macos")]
+    screenshots: bool,
 }
 
 #[cfg(unix)]
 impl DesktopTool {
-    pub(crate) fn convert_result(result: &Value, detail: ImageDetail) -> ToolOutput {
+    #[doc(hidden)]
+    pub fn prepare_args(
+        action: &str,
+        args: &mut Value,
+        session_id: &str,
+        turn_id: Option<&str>,
+        screenshots: bool,
+    ) {
+        if let Some(map) = args.as_object_mut() {
+            if !session_id.is_empty() {
+                map.entry("session_id".to_owned())
+                    .or_insert_with(|| session_id.into());
+            }
+            if let Some(turn_id) = turn_id {
+                map.entry("turn_id".to_owned())
+                    .or_insert_with(|| turn_id.into());
+            }
+            if screenshots {
+                if matches!(
+                    action,
+                    "click" | "drag" | "press_key" | "type_text" | "paste" | "scroll"
+                ) {
+                    map.entry("include_screenshot".to_owned())
+                        .or_insert_with(|| true.into());
+                }
+            } else {
+                map.insert("include_screenshot".to_owned(), json!(false));
+                if action == "observe"
+                    && map.get("include_ax").and_then(Value::as_bool).is_none()
+                    && map
+                        .get("include_accessibility_tree")
+                        .and_then(Value::as_bool)
+                        .is_none()
+                {
+                    map.insert("include_ax".to_owned(), json!(true));
+                }
+                if action == "run_steps"
+                    && let Some(steps) = map.get_mut("steps").and_then(Value::as_array_mut)
+                {
+                    for step in steps {
+                        if let Some(step_obj) = step.as_object_mut() {
+                            let step_tool = step_obj
+                                .get("tool")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                            let step_args = step_obj
+                                .entry("args".to_owned())
+                                .or_insert_with(|| json!({}));
+                            if !step_args.is_object() {
+                                *step_args = json!({});
+                            }
+                            if let Some(step_map) = step_args.as_object_mut() {
+                                step_map.insert("include_screenshot".to_owned(), json!(false));
+                                if step_tool.as_deref() == Some("observe")
+                                    && step_map
+                                        .get("include_ax")
+                                        .and_then(Value::as_bool)
+                                        .is_none()
+                                    && step_map
+                                        .get("include_accessibility_tree")
+                                        .and_then(Value::as_bool)
+                                        .is_none()
+                                {
+                                    step_map.insert("include_ax".to_owned(), json!(true));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn strip_images(mut output: ToolOutput) -> ToolOutput {
+        if let ToolOutputBody::Content(items) = &mut output.output {
+            items.retain(|item| !matches!(item, ToolOutputContent::InputImage { .. }));
+            if items.is_empty() {
+                items.push(ToolOutputContent::InputText {
+                    text: "ok".to_owned(),
+                });
+            }
+        }
+        output
+    }
+
+    #[doc(hidden)]
+    pub fn convert_result(result: &Value, detail: ImageDetail) -> ToolOutput {
         let is_error = result["isError"] == true;
         let mut items = Vec::new();
         if let Some(arr) = result["content"].as_array() {
@@ -345,23 +457,13 @@ impl Tool for DesktopTool {
                     .as_str()
                     .ok_or_else(|| ToolError::from("desktop requires action"))?;
                 let mut args = value.get("args").cloned().unwrap_or_else(|| json!({}));
-                if let Some(map) = args.as_object_mut() {
-                    if !session_id.is_empty() {
-                        map.entry("session_id".to_owned())
-                            .or_insert_with(|| session_id.into());
-                    }
-                    if let Some(turn_id) = turn_id {
-                        map.entry("turn_id".to_owned())
-                            .or_insert_with(|| turn_id.into());
-                    }
-                    if matches!(
-                        action,
-                        "click" | "drag" | "press_key" | "type_text" | "paste" | "scroll"
-                    ) {
-                        map.entry("include_screenshot".to_owned())
-                            .or_insert_with(|| true.into());
-                    }
-                }
+                Self::prepare_args(
+                    action,
+                    &mut args,
+                    &session_id,
+                    turn_id.as_deref(),
+                    self.screenshots,
+                );
                 let detail = match value["detail"].as_str() {
                     Some("original" | "high") => ImageDetail::Original,
                     Some("auto") => ImageDetail::Auto,
@@ -372,7 +474,11 @@ impl Tool for DesktopTool {
                     .call_tool(action, args)
                     .await
                     .map_err(|error| ToolError::from(error.message))?;
-                Ok(Self::convert_result(&res, detail))
+                let mut output = Self::convert_result(&res, detail);
+                if !self.screenshots {
+                    output = Self::strip_images(output);
+                }
+                Ok(output)
             }
             #[cfg(not(target_os = "macos"))]
             {
