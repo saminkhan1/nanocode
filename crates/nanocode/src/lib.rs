@@ -517,7 +517,7 @@ pub use nanocode_mcp_events as mcp_events;
 pub use nanocode_scope as scope;
 
 pub mod gates {
-    pub use nanocode_agent::GateLog;
+    pub use nanocode_agent::{GateHolds, GateLog, Resolved};
     #[cfg(feature = "subagents-lite")]
     pub use nanocode_agent::gate_children;
     #[cfg(not(target_family = "wasm"))]

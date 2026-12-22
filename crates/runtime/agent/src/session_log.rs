@@ -155,6 +155,20 @@ const READ_PART: Dialects = [
     "SELECT data FROM log_parts WHERE key = ?1",
     "SELECT data FROM log_parts WHERE key = $1::text",
 ];
+const DELETE_SCOPE: [Dialects; 3] = [
+    [
+        "DELETE FROM log_turns WHERE scope = ?1 RETURNING scope",
+        "DELETE FROM log_turns WHERE scope = $1::text RETURNING scope",
+    ],
+    [
+        "DELETE FROM log_chunks WHERE scope = ?1 RETURNING scope",
+        "DELETE FROM log_chunks WHERE scope = $1::text RETURNING scope",
+    ],
+    [
+        "DELETE FROM log_heads WHERE scope = ?1 RETURNING scope",
+        "DELETE FROM log_heads WHERE scope = $1::text RETURNING scope",
+    ],
+];
 const PAYLOAD_MARK: &str = "{\"$nanocode_log\":";
 
 #[derive(Serialize, Deserialize)]
@@ -813,6 +827,26 @@ impl<H: Sql + ?Sized> Log<H> {
             physical_limit: None,
             blobs: None,
         }
+    }
+
+    async fn delete(&self) -> Result<bool, StoreError> {
+        if self.physical_limit.is_some() || self.blobs.is_some() {
+            return Err(StoreError::NotCommitted(
+                "a session log that spills payloads shares them across scopes, so it deletes no scope"
+                    .into(),
+            ));
+        }
+        let dialect = self.host.dialect();
+        let scope: &str = &self.scope;
+        let statements: Vec<SqlStatement<'_>> = DELETE_SCOPE
+            .iter()
+            .map(|sql| SqlStatement {
+                sql: dialect.pick(sql),
+                params: vec![scope],
+            })
+            .collect();
+        let deleted = self.run("delete_scope", &statements).await?;
+        Ok(deleted.iter().any(|rows| !rows.is_empty()))
     }
 
     fn event_fits(&self, request_id: Option<&str>, body: &str) -> bool {
@@ -3028,6 +3062,23 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> SessionLog<H> {
         let entries = entries.to_vec();
         self.write(move |log, writer| Box::pin(async move { log.stage(writer, &entries).await }))
             .await
+    }
+
+    pub async fn delete(&self) -> Result<bool, StoreError> {
+        self.write(|log, writer| {
+            Box::pin(async move {
+                if !writer.buffer.is_empty() {
+                    return Err(StoreError::NotCommitted(
+                        "the session log holds events it has not written, so it deletes nothing".into(),
+                    ));
+                }
+                let deleted = log.delete().await?;
+                writer.ready = false;
+                writer.stale = true;
+                Ok(deleted)
+            })
+        })
+        .await
     }
 
     pub async fn flush(&self) -> Result<(), StoreError> {
