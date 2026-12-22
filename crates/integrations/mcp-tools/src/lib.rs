@@ -75,7 +75,6 @@ pub struct Mcp {
     oauth_store: Option<Arc<dyn McpOAuthStore>>,
     #[cfg(not(target_family = "wasm"))]
     oauth_metadata: Arc<nanocode_mcp_http::oauth::OAuthMetadataCache>,
-    #[cfg(target_family = "wasm")]
     http_sender: Option<Arc<dyn nanocode_http::layer::Sender>>,
 
     #[cfg(not(target_family = "wasm"))]
@@ -91,7 +90,6 @@ pub(crate) struct Launcher {
     oauth_store: Option<Arc<dyn McpOAuthStore>>,
     #[cfg(not(target_family = "wasm"))]
     oauth_metadata: Arc<nanocode_mcp_http::oauth::OAuthMetadataCache>,
-    #[cfg(target_family = "wasm")]
     http_sender: Option<Arc<dyn nanocode_http::layer::Sender>>,
     #[cfg(not(target_family = "wasm"))]
     session: Arc<OnceLock<SessionEnvironment>>,
@@ -116,7 +114,6 @@ pub struct McpBuilder {
     servers: BTreeMap<String, McpServer>,
     #[cfg(not(target_family = "wasm"))]
     oauth_store: Option<Arc<dyn McpOAuthStore>>,
-    #[cfg(target_family = "wasm")]
     http_sender: Option<Arc<dyn nanocode_http::layer::Sender>>,
     duplicate: Option<String>,
     discovery_timeout: Option<Duration>,
@@ -130,6 +127,7 @@ pub struct McpHandle {
     state: Arc<ProviderState>,
     oauth_store: Option<Arc<dyn McpOAuthStore>>,
     oauth_metadata: Arc<nanocode_mcp_http::oauth::OAuthMetadataCache>,
+    http_sender: Option<Arc<dyn nanocode_http::layer::Sender>>,
     session: Arc<OnceLock<SessionEnvironment>>,
 }
 
@@ -344,6 +342,7 @@ impl Mcp {
             state: Arc::clone(&self.state),
             oauth_store: self.oauth_store.clone(),
             oauth_metadata: Arc::clone(&self.oauth_metadata),
+            http_sender: self.http_sender.clone(),
             session: Arc::clone(&self.session),
         }
     }
@@ -577,7 +576,6 @@ impl Tool for PreparedMcpTool {
 }
 
 impl McpBuilder {
-    #[cfg(target_family = "wasm")]
     #[must_use]
     pub fn http_sender(mut self, sender: Arc<dyn nanocode_http::layer::Sender>) -> Self {
         self.http_sender = Some(sender);
@@ -662,7 +660,6 @@ impl McpBuilder {
             oauth_store: self.oauth_store.clone(),
             #[cfg(not(target_family = "wasm"))]
             oauth_metadata: Arc::clone(&oauth_metadata),
-            #[cfg(target_family = "wasm")]
             http_sender: self.http_sender.clone(),
             #[cfg(not(target_family = "wasm"))]
             session: Arc::clone(&session),
@@ -679,7 +676,6 @@ impl McpBuilder {
             oauth_store: self.oauth_store,
             #[cfg(not(target_family = "wasm"))]
             oauth_metadata,
-            #[cfg(target_family = "wasm")]
             http_sender: self.http_sender,
             #[cfg(not(target_family = "wasm"))]
             session,
@@ -744,6 +740,7 @@ impl McpHandle {
             self.session.get(),
             self.oauth_store.clone(),
             Arc::clone(&self.oauth_metadata),
+            self.http_sender.as_ref(),
             parent,
         )
         .await;
@@ -807,6 +804,11 @@ impl McpHandle {
             .iter()
             .find(|server| server.name == server_name)
             .ok_or_else(|| McpControlError::UnknownServer(server_name.to_owned()))?;
+        if self.http_sender.is_some() {
+            return Err(McpControlError::OAuth(format!(
+                "MCP server `{server_name}` sends through McpBuilder::http_sender, which does not log in with OAuth"
+            )));
+        }
         let store = self
             .oauth_store
             .clone()
@@ -917,7 +919,6 @@ impl Launcher {
             let oauth_metadata = Arc::clone(&self.oauth_metadata);
             #[cfg(not(target_family = "wasm"))]
             let session = self.session.get().cloned();
-            #[cfg(target_family = "wasm")]
             let sender = self.http_sender.clone();
             let span = info_span!(
                 target: "nanocode_code_mode",
@@ -937,6 +938,7 @@ impl Launcher {
                     session.as_ref(),
                     oauth_store,
                     oauth_metadata,
+                    sender.as_ref(),
                     &span,
                 )
                 .await;
@@ -1018,6 +1020,32 @@ impl DynamicToolProvider for Mcp {
         })
     }
 
+    /// Waits for discovery (starting on-demand servers) before answering, so a call made before `tools/list`
+    /// returns still finds its tool. A name outside every server's namespace answers at once, unstarted.
+    fn resolve<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        name: &'life1 str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            if !self
+                .servers
+                .iter()
+                .any(|server| name.starts_with(&server.model_namespace))
+            {
+                return false;
+            }
+            self.state
+                .ready_entry(name)
+                .await
+                .is_some_and(|entry| entry.tool_exposure.is_callable())
+        })
+    }
+
     fn execute<'life0, 'life1, 'life2, 'async_trait>(
         &'life0 self,
         name: &'life1 str,
@@ -1074,6 +1102,15 @@ impl DynamicToolProvider for Mcp {
             output
         })
     }
+}
+
+/// A failed call the server may have received and run (its transport dropped after sending, or it timed out): the
+/// error carries nanocode's `outcome_unknown` marker, so no caller records it as a call that did not run. `error` is
+/// what Code Mode throws to the script (`failureText`), as in its own interrupted-call result.
+fn outcome_unknown(message: String) -> ToolOutput {
+    ToolOutput::error(message.clone()).with_structured_result(
+        json!({"outcome": "unknown", "outcome_unknown": true, "error": message}),
+    )
 }
 
 async fn execute_mcp_entry(
@@ -1349,15 +1386,21 @@ async fn call_mcp_entry_outcome(
         Ok(Err(error)) => {
             span.record("status", "failed");
             span.record("otel.status_code", "ERROR");
-            return Err(ToolOutput::error(format!(
+            let message = format!(
                 "MCP tool {}/{} failed: {error}",
                 entry.server_name, entry.remote_name
-            )));
+            );
+            return Err(match error.effect() {
+                McpCallEffect::Unknown => outcome_unknown(message),
+                McpCallEffect::Refused(_) | McpCallEffect::Unsent | McpCallEffect::Unauthorized => {
+                    ToolOutput::error(message)
+                }
+            });
         }
         Err(_) => {
             span.record("status", "timeout");
             span.record("otel.status_code", "ERROR");
-            return Err(ToolOutput::error(format!(
+            return Err(outcome_unknown(format!(
                 "MCP tool {}/{} {}",
                 entry.server_name,
                 entry.remote_name,
