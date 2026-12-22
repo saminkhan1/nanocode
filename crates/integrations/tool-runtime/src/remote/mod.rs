@@ -15,7 +15,7 @@ pub mod peer;
 mod pricing;
 mod read;
 #[cfg(not(target_family = "wasm"))]
-pub use hand::{ConfirmRefusal, Hand, HandEndpoint, HandEvent};
+pub use hand::{ConfirmRefusal, HAND_VERSION, Hand, HandEndpoint, HandEvent};
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use native::SocketShutdown;
 #[cfg(not(target_family = "wasm"))]
