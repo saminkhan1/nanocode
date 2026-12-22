@@ -362,7 +362,10 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
     #[must_use]
     pub fn working_directory_resolver<F>(mut self, resolve: F) -> Self
     where
-        F: Fn(&str) -> Result<Option<PathBuf>> + Send + Sync + 'static,
+        F: Fn(&nanocode_tool_host::SessionEnvironment) -> Result<Option<PathBuf>>
+            + Send
+            + Sync
+            + 'static,
     {
         self.data.working_directory = Some(Arc::new(resolve));
         self
@@ -1144,7 +1147,7 @@ impl RuntimeBackend for Registered {
         let backend = self.0.clone();
         Box::pin(async move {
             let RuntimeRequest {
-                request: spec,
+                request: mut spec,
                 settings,
                 defaults,
                 workspace,
@@ -1166,13 +1169,33 @@ impl RuntimeBackend for Registered {
             let session_id = spec
                 .durable_state
                 .as_ref()
-                .map(|state| state.state_id())
-                .or_else(|| spec.checkpoint.as_ref().map(SessionCheckpoint::session_id))
-                .or(spec.options.session_id.as_deref());
-            let workspace = session_id
-                .map(|id| spec.spawn_factory.working_directory(id))
-                .transpose()?
-                .flatten()
+                .map(|state| state.state_id().to_owned())
+                .or_else(|| {
+                    spec.checkpoint
+                        .as_ref()
+                        .map(|checkpoint| checkpoint.session_id().to_owned())
+                })
+                .or_else(|| spec.options.session_id.clone())
+                .unwrap_or_else(|| {
+                    let issued = nanocode_platform::uuid_v7().to_string();
+                    spec.options.session_id = Some(issued.clone());
+                    issued
+                });
+            let lineage = spec
+                .durable_state
+                .as_ref()
+                .and_then(|state| state.known_record())
+                .map(|record| record.lineage.clone())
+                .or_else(|| {
+                    spec.checkpoint
+                        .as_ref()
+                        .map(|checkpoint| checkpoint.lineage().clone())
+                })
+                .or_else(|| spec.parent.as_ref().map(AgentHandle::child_lineage))
+                .unwrap_or_else(|| crate::Lineage::root(session_id.clone()));
+            let workspace = spec
+                .spawn_factory
+                .working_directory(&lineage.environment(&session_id))?
                 .map_or(workspace, Arc::from);
             let request = crate::BackendRequest {
                 tools,
@@ -1241,6 +1264,10 @@ fn persistent_recipe(
                         if spec.options.provider.is_none() {
                             spec.options.provider.clone_from(&record.provider);
                         }
+                        if spec.settings.instructions.is_none() {
+                            spec.settings.instructions =
+                                record.instructions.as_deref().map(Arc::from);
+                        }
                         spec.durable_state = Some(
                             store
                                 .prepare_resume(checkpoint.session_id())
@@ -1289,6 +1316,7 @@ fn persistent_recipe(
                 )
                 .with_lineage(lineage);
                 record.provider.clone_from(&spec.options.provider);
+                record.instructions = spec.settings.instructions.as_deref().map(str::to_owned);
                 spec.durable_state =
                     Some(store.prepare_session(record).await.map_err(catalog_error)?);
             }
@@ -1805,12 +1833,22 @@ impl AgentRuntime {
             .harness_model(model.clone())
             .thinking(thinking);
         options.provider.clone_from(&record.provider);
+        let instructions = record
+            .instructions
+            .as_deref()
+            .filter(|_| {
+                !crate::router::sim::mutated(crate::router::sim::Mutation::ReopenDropsInstructions)
+            })
+            .map(Arc::from);
         let spec = AgentSpec {
             parent: None,
             options,
             model,
             thinking,
-            settings: Settings::default(),
+            settings: Settings {
+                instructions,
+                ..Settings::default()
+            },
             spawn_factory: self.spawn_factory(),
             host_context: None,
             checkpoint: None,

@@ -237,8 +237,7 @@ impl RemoteChildren {
             spec.model.clone(),
             Arc::new(ChildFactory(Arc::downgrade(&self))) as Arc<dyn AgentFactory>,
         )
-        .with_root_session_id(spec.lineage.root_session_id.as_str())
-        .with_origin(spec.lineage.origin);
+        .with_lineage(&spec.lineage);
         if let Some(factory) = Option::clone(&self.spawn_factory.get()) {
             handle = handle.with_spawn_factory(factory);
         }

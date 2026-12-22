@@ -3,6 +3,7 @@ use nanocode::claude::transport::{
     HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport,
 };
 use nanocode::{Agent, ModelSelection, agent::SpawnOptions};
+use nanocode_home::SessionEnvironment;
 use nanocode_process_contracts::{
     ExecCommand, ExecCommandResult, ProcessFuture, ShellExecutor, WriteStdin,
 };
@@ -24,6 +25,10 @@ const READ: &str = "Read workspace.txt";
 struct Placement {
     next: Atom<PathBuf>,
     sessions: Atom<BTreeMap<String, PathBuf>>,
+    /// Places only the root it started and, through the parent each one reports under that root, the root's
+    /// descendants, and refuses any session it cannot place, the way a host that fails closed does. Otherwise
+    /// every session gets the next directory on first sight.
+    root: Option<String>,
 }
 
 impl Placement {
@@ -31,16 +36,48 @@ impl Placement {
         Self {
             next: Atom::new(PathBuf::from(path)),
             sessions: Atom::new(BTreeMap::new()),
+            root: None,
         }
     }
 
-    fn directory(&self, session: &str) -> PathBuf {
-        self.sessions.update(|sessions| {
+    fn by_root(root: &str, path: &str) -> Self {
+        Self {
+            next: Atom::new(PathBuf::from(path)),
+            sessions: Atom::new(BTreeMap::from([(root.to_owned(), PathBuf::from(path))])),
+            root: Some(root.to_owned()),
+        }
+    }
+
+    fn directory(&self, session: &SessionEnvironment) -> Result<PathBuf, String> {
+        if let Some(root) = &self.root {
+            return self.sessions.update(|sessions| {
+                let reported = session.root_session_id() == root;
+                if let Some(directory) = sessions.get(session.session_id()).filter(|_| reported) {
+                    return Ok(directory.clone());
+                }
+                let directory = session
+                    .parent_session_id()
+                    .filter(|_| reported)
+                    .and_then(|parent| sessions.get(parent))
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!(
+                            "placement: cannot place session {} reporting root {} and parent {:?}",
+                            session.session_id(),
+                            session.root_session_id(),
+                            session.parent_session_id()
+                        )
+                    })?;
+                sessions.insert(session.session_id().to_owned(), directory.clone());
+                Ok(directory)
+            });
+        }
+        Ok(self.sessions.update(|sessions| {
             sessions
-                .entry(session.to_owned())
+                .entry(session.session_id().to_owned())
                 .or_insert_with(|| self.next.get().as_ref().clone())
                 .clone()
-        })
+        }))
     }
 }
 
@@ -311,7 +348,9 @@ fn runtime_for(
     let builder = Nanocode::builder()
         .tools_factory(move |handle| {
             nanocode::antigravity::host_tools(
-                tools_placement.directory(handle.session_id()),
+                tools_placement
+                    .directory(&handle.session_environment())
+                    .map_err(nanocode_tool_host::ToolsBuildError::HostInitialization)?,
                 PathBuf::from("/nanocode-sim/placement/log"),
                 Arc::new(NoFiles),
                 Arc::new(ProbeShell(Arc::clone(&writes))),
@@ -330,13 +369,16 @@ fn runtime_for(
         .for_backend::<Gemini>()
         .model(MODEL);
     let builder = if placed && mutation != AntigravityMutation::IgnorePlacementResolver {
-        builder.working_directory_resolver(move |session_id: &str| {
-            Ok(Some(placement.directory(session_id)))
+        builder.working_directory_resolver(move |session: &SessionEnvironment| {
+            placement
+                .directory(session)
+                .map(Some)
+                .map_err(nanocode::NanocodeError::InvalidRequest)
         })
     } else if placed {
         builder
     } else {
-        builder.working_directory_resolver(|_session_id: &str| Ok(None))
+        builder.working_directory_resolver(|_session: &SessionEnvironment| Ok(None))
     };
     builder.build().map_err(|error| error.to_string())
 }
@@ -403,6 +445,339 @@ async fn children(fork: &Agent, placement: &Placement) -> Result<(), String> {
     let (own, _) = child.spawn().await.map_err(|error| error.to_string())?;
     check(&own, "child with its own placement", CHILD_TEXT).await?;
     Ok(())
+}
+
+/// Where a lineage case keeps its sessions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kept {
+    /// A session store with checkpoints.
+    Store,
+    /// A store that keeps only facts, in the root's family.
+    Facts,
+}
+
+async fn store_for(
+    media: &Media,
+    kept: Kept,
+    root: &ModelSelection,
+) -> Result<SessionStore, String> {
+    let extract: Arc<dyn nanocode_gates::Extract> = match kept {
+        Kept::Store => return Ok(media.open(Store::Kv).await?.0),
+        Kept::Facts if root.as_codex().is_some() => Arc::new(
+            nanocode_backend_codex::durability::CodexExtract::new(false, Vec::new()),
+        ),
+        Kept::Facts if root.family() == nanocode::HarnessFamily::Claude => {
+            Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new()))
+        }
+        Kept::Facts => return Ok(media.open(Store::GateLog).await?.0),
+    };
+    let facts = Arc::new(GateFacts::new(GateConfig {
+        store: Arc::clone(&media.gates) as SharedGates,
+        policy: nanocode_gates::Policy {
+            codec: Codec::Plain,
+            at_risk: Default::default(),
+            seen: Window::Turns(8),
+            thinking: nanocode_gatelog::ThinkingRetention::Session,
+        },
+        extract,
+        tools: Arc::new(NoEffects),
+        workspace: None,
+    }));
+    nanocode::session_store(GateStateStore::new(facts))
+        .map_err(|error| format!("session store: {error}"))
+}
+
+/// A host that placed only the root session it started: every child, of any family, and a child's own child
+/// report that root as their lineage, so each runs in the root's directory, and so does each of them reopened,
+/// on the same runtime and after a restart.
+async fn lineage_case(
+    model: Arc<ProbeModel>,
+    media: &Media,
+    mutation: AntigravityMutation,
+    root_model: ModelSelection,
+    kept: Kept,
+) -> Result<(), String> {
+    let writes_before = model.writes.get().len();
+    let store = store_for(media, kept, &root_model).await?;
+    let root_id = nanocode_platform::uuid_v7().to_string();
+    let placement = Arc::new(Placement::by_root(&root_id, OVERRIDE));
+    let runtime = runtime_for(
+        Arc::clone(&model),
+        store.clone(),
+        Some(Arc::clone(&placement)),
+        mutation,
+    )?;
+    let (root, _) = runtime
+        .spawn()
+        .session_id(&root_id)
+        .harness_model(root_model)
+        .build()
+        .await
+        .map_err(|error| error.to_string())?;
+    context(&root, OVERRIDE).await?;
+    check(&root, "placed root", OVERRIDE_TEXT).await?;
+    let mut checks = 1;
+    let families = [
+        ("same-harness", SpawnOptions::new()),
+        (
+            "Antigravity",
+            SpawnOptions::new().harness_model(AntigravityHarness::selection(MODEL)),
+        ),
+        (
+            "Claude",
+            SpawnOptions::new()
+                .harness_model(ModelSelection::Claude(nanocode::ClaudeModel::Haiku55)),
+        ),
+        (
+            "Codex",
+            SpawnOptions::new().harness_model(ModelSelection::Codex(nanocode::codex::Model::Luna)),
+        ),
+    ];
+    let mut spawned = Vec::new();
+    // A facts store reads one family's facts, so its children stay in the root's family.
+    for (label, options) in families
+        .into_iter()
+        .filter(|(label, _)| kept != Kept::Facts || *label == "same-harness")
+    {
+        let (child, _) = root
+            .spawn_with(options)
+            .await
+            .map_err(|error| format!("{label} child of a placed root: {error}"))?;
+        context(&child, OVERRIDE).await?;
+        check(
+            &child,
+            &format!("{label} child of a placed root"),
+            OVERRIDE_TEXT,
+        )
+        .await?;
+        let (grandchild, _) = child
+            .spawn()
+            .await
+            .map_err(|error| format!("child of a {label} child: {error}"))?;
+        context(&grandchild, OVERRIDE).await?;
+        check(
+            &grandchild,
+            &format!("child of a {label} child"),
+            OVERRIDE_TEXT,
+        )
+        .await?;
+        checks += 2;
+        spawned.push((format!("{label} child"), child));
+        spawned.push((format!("child of a {label} child"), grandchild));
+    }
+    {
+        let mut ids = vec![("root".to_owned(), root_id.clone())];
+        ids.extend(
+            spawned
+                .iter()
+                .map(|(label, agent)| (label.clone(), agent.session_id().to_owned())),
+        );
+        for (_, agent) in &spawned {
+            agent
+                .disconnect()
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        root.disconnect().await.map_err(|error| error.to_string())?;
+        for (label, id) in &ids[1..] {
+            checks += reopened(&runtime, label, id, "reopened").await?;
+        }
+        runtime
+            .shutdown()
+            .await
+            .map_err(|error| error.to_string())?;
+        let restarted = runtime_for(Arc::clone(&model), store, Some(placement), mutation)?;
+        for (label, id) in &ids {
+            checks += reopened(&restarted, label, id, "restarted").await?;
+        }
+    }
+    let writes = model.writes.get();
+    if writes.len() != writes_before + checks
+        || writes[writes_before..]
+            .iter()
+            .any(|path| path.parent() != Some(Path::new(OVERRIDE)))
+    {
+        return Err(format!(
+            "placement: unexpected lineage shell writes {writes:?}"
+        ));
+    }
+    Ok(())
+}
+
+async fn reopened(runtime: &Nanocode, label: &str, id: &str, how: &str) -> Result<usize, String> {
+    let (opened, _) = runtime
+        .open_session(id)
+        .await
+        .map_err(|error| format!("{how} {label}: {error}"))?;
+    context(&opened, OVERRIDE).await?;
+    check(&opened, &format!("{how} {label}"), OVERRIDE_TEXT).await?;
+    opened
+        .disconnect()
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(1)
+}
+
+/// Builds a runtime for a backend the shared case runtime does not carry.
+type Single = dyn Fn(Arc<Placement>) -> Result<Nanocode, String>;
+
+/// A session on a Pi or registered backend, and its children, placed only through the root that started them,
+/// can each be placed again when reopened and after a restart: a host that fails closed refuses any session that
+/// reports the wrong root.
+async fn single_case(
+    label: &str,
+    build: &Single,
+    root: ModelSelection,
+    child: SpawnOptions,
+    grandchild: bool,
+) -> Result<(), String> {
+    // These backends' default file tools need their directory to exist.
+    let directory = std::env::temp_dir().join("nanocode-sim-placement");
+    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    let root_id = nanocode_platform::uuid_v7().to_string();
+    let placement = Arc::new(Placement::by_root(
+        &root_id,
+        directory
+            .to_str()
+            .ok_or("placement: temp dir is not UTF-8")?,
+    ));
+    let runtime = build(Arc::clone(&placement))?;
+    let (root, _) = runtime
+        .spawn()
+        .session_id(&root_id)
+        .harness_model(root)
+        .build()
+        .await
+        .map_err(|error| format!("{label} root: {error}"))?;
+    let (child, _) = root
+        .spawn_with(child)
+        .await
+        .map_err(|error| format!("{label} child: {error}"))?;
+    let mut agents = vec![child];
+    if grandchild {
+        let (grandchild, _) = agents[0]
+            .spawn()
+            .await
+            .map_err(|error| format!("{label} grandchild: {error}"))?;
+        agents.push(grandchild);
+    }
+    let mut ids = Vec::new();
+    for agent in agents.iter().rev().chain([&root]) {
+        ids.push(agent.session_id().to_owned());
+        agent
+            .disconnect()
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    for (how, runtime) in [("reopened", runtime), ("restarted", build(placement)?)] {
+        for id in &ids {
+            let (opened, _) = runtime
+                .open_session(id)
+                .await
+                .map_err(|error| format!("{label} {how} {id}: {error}"))?;
+            opened
+                .disconnect()
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        runtime
+            .shutdown()
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn resolver(
+    placement: Arc<Placement>,
+) -> impl Fn(&SessionEnvironment) -> Result<Option<PathBuf>, nanocode::NanocodeError>
++ Send
++ Sync
++ 'static {
+    move |session| {
+        placement
+            .directory(session)
+            .map(Some)
+            .map_err(nanocode::NanocodeError::InvalidRequest)
+    }
+}
+
+fn claude_client(model: &Arc<ProbeModel>) -> Result<nanocode::ClaudeClient, String> {
+    Ok(nanocode::ClaudeClient::messages_api(
+        "http://model.sim/v1",
+        "sk-sim",
+        Duration::from_secs(10),
+        Duration::from_secs(600),
+    )
+    .map_err(|error| error.to_string())?
+    .with_transport(ClaudeModel(Arc::clone(model))))
+}
+
+const PI_MODEL: &str = "gpt-6.2-astra";
+
+/// A Pi child of a Claude root (Pi agents spawn no children of their own).
+async fn pi_case(model: Arc<ProbeModel>, media: &Media) -> Result<(), String> {
+    use nanocode::pi::PiBuilder as _;
+    let store = media.open(Store::Kv).await?.0;
+    let build = move |placement: Arc<Placement>| {
+        let tools =
+            nanocode::pi::host_tools(PathBuf::from(RUNTIME), Arc::new(NoFiles), Arc::new(NoShell))
+                .map_err(|error| error.to_string())?;
+        Nanocode::builder()
+            .runner_management(false)
+            .workspace(RUNTIME)
+            .durability(store.clone())
+            .claude(nanocode::ClaudeHarness::new(claude_client(&model)?))
+            .pi(nanocode::pi::PiHarness::new()
+                .openai(nanocode::pi::OpenAiEndpoint {
+                    base_url: "http://model.sim/v1".to_owned(),
+                    api_key: Some("sk-sim".to_owned()),
+                    subscription: false,
+                    model_prefix: None,
+                })
+                .sender(Arc::clone(&model) as Arc<dyn nanocode_http::layer::Sender>)
+                .tools(tools))
+            .working_directory_resolver(resolver(placement))
+            .build()
+            .map_err(|error| error.to_string())
+    };
+    single_case(
+        "Pi",
+        &build,
+        ModelSelection::Claude(nanocode::ClaudeModel::Haiku55),
+        SpawnOptions::new().harness_model(ModelSelection::new(
+            nanocode::HarnessFamily::new(nanocode::pi::FAMILY),
+            PI_MODEL,
+        )),
+        false,
+    )
+    .await
+}
+
+/// A Claude client registered as a plain backend, its child and its child's child.
+async fn registered_case(model: Arc<ProbeModel>, media: &Media) -> Result<(), String> {
+    let store = media.open(Store::Kv).await?.0;
+    let build = move |placement: Arc<Placement>| {
+        Nanocode::builder()
+            .runner_management(false)
+            .workspace(RUNTIME)
+            .durability(store.clone())
+            .backend(nanocode::Claude::new(
+                claude_client(&model)?,
+                nanocode::ClaudeModel::Haiku55.as_str(),
+            ))
+            .working_directory_resolver(resolver(placement))
+            .build()
+            .map_err(|error| error.to_string())
+    };
+    single_case(
+        "registered Claude",
+        &build,
+        ModelSelection::Claude(nanocode::ClaudeModel::Haiku55),
+        SpawnOptions::new(),
+        true,
+    )
+    .await
 }
 
 async fn source(
@@ -555,7 +930,32 @@ async fn run(
             .await
             .map_err(|error| format!("{label} placement: {error}"))?;
     }
-    Ok(())
+    let mut wrong = Vec::new();
+    for kept in [Kept::Store, Kept::Facts] {
+        for root_model in [
+            ModelSelection::Codex(nanocode::codex::Model::Luna),
+            ModelSelection::Claude(nanocode::ClaudeModel::Haiku55),
+            AntigravityHarness::selection(MODEL),
+        ] {
+            let label = root_model.to_string();
+            if let Err(error) =
+                lineage_case(Arc::clone(&model), media, mutation, root_model, kept).await
+            {
+                wrong.push(format!("{label} lineage placement ({kept:?}): {error}"));
+            }
+        }
+    }
+    if let Err(error) = pi_case(Arc::clone(&model), media).await {
+        wrong.push(format!("Pi placement: {error}"));
+    }
+    if let Err(error) = registered_case(Arc::clone(&model), media).await {
+        wrong.push(format!("registered placement: {error}"));
+    }
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(wrong.join("; "))
+    }
 }
 
 pub(super) fn simulate(seed: u64, mutation: AntigravityMutation) -> (u64, Vec<String>) {
