@@ -548,6 +548,7 @@ struct GateState {
     focus: Option<FocusTarget>,
     focus_epoch: u64,
     audio_consent: bool,
+    allow_sensitive: bool,
 }
 
 #[derive(Default)]
@@ -560,6 +561,18 @@ impl ControlGate {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[must_use]
+    pub fn with_allow_sensitive(self, allow: bool) -> Self {
+        self.set_allow_sensitive(allow);
+        self
+    }
+
+    pub fn set_allow_sensitive(&self, allow: bool) {
+        self.state.update(|state| {
+            state.allow_sensitive = allow;
+        });
     }
 
     pub fn interrupt(&self, reason: InterruptReason) {
@@ -604,7 +617,10 @@ impl ControlGate {
     }
 
     pub fn check_policy(&self, app_name: &str, app_id: &str) -> Result<(), String> {
-        if !sim::mutated(sim::Mutation::AllowSensitiveApp) && policy::sensitive(app_id) {
+        if !self.state.read(|state| state.allow_sensitive)
+            && !sim::mutated(sim::Mutation::AllowSensitiveApp)
+            && policy::sensitive(app_id)
+        {
             return Err(format!(
                 "{app_name} ({app_id}) is protected by sensitive-app policy, so nothing ran."
             ));
