@@ -11,6 +11,8 @@ pub enum Mutation {
     CallKeepsEscalation,
     ResumeIgnoresAnswer,
     TurnKeepsMetadata,
+    NestedSkipsAfter,
+    KeepsRaw,
     CellsUngated,
     NestedToolsUnsorted,
     DirectToolsUnsorted,
