@@ -7,6 +7,7 @@ use std::{
 pub struct SessionEnvironment {
     session_id: Arc<str>,
     root_session_id: Arc<str>,
+    parent_session_id: Option<Arc<str>>,
 }
 
 impl SessionEnvironment {
@@ -21,6 +22,7 @@ impl SessionEnvironment {
         Self {
             session_id: Arc::from(session_id.as_ref()),
             root_session_id: Arc::from(root_session_id.as_ref()),
+            parent_session_id: None,
         }
     }
 
@@ -30,7 +32,14 @@ impl SessionEnvironment {
         Self {
             root_session_id: Arc::clone(&session_id),
             session_id,
+            parent_session_id: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_parent_session_id(mut self, parent_session_id: Option<&str>) -> Self {
+        self.parent_session_id = parent_session_id.map(Arc::from);
+        self
     }
 
     #[must_use]
@@ -41,6 +50,11 @@ impl SessionEnvironment {
     #[must_use]
     pub fn root_session_id(&self) -> &str {
         &self.root_session_id
+    }
+
+    #[must_use]
+    pub fn parent_session_id(&self) -> Option<&str> {
+        self.parent_session_id.as_deref()
     }
 
     #[must_use]

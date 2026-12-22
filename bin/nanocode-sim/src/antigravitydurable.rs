@@ -13,6 +13,7 @@ mod prefix;
 mod priority;
 mod providers;
 mod read_image;
+mod reopen;
 mod retry;
 mod steers;
 mod streak;
@@ -166,10 +167,11 @@ pub enum AntigravityMutation {
     SubscriptionStaleProject,
     SubscriptionLoginReloadSkipped,
     SubscriptionHarnessResetSkipped,
+    ReopenDropsInstructions,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 90] = [
+    const ALL: [Self; 91] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -260,6 +262,7 @@ impl AntigravityMutation {
         Self::SubscriptionStaleProject,
         Self::SubscriptionLoginReloadSkipped,
         Self::SubscriptionHarnessResetSkipped,
+        Self::ReopenDropsInstructions,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -370,6 +373,7 @@ impl AntigravityMutation {
             Self::SubscriptionHarnessResetSkipped => {
                 "antigravity_subscription_harness_reset_skipped"
             }
+            Self::ReopenDropsInstructions => "antigravity_reopen_drops_instructions",
         }
     }
 
@@ -464,13 +468,17 @@ impl AntigravityMutation {
             | Self::EnvironmentDropped
             | Self::RedispatchOnResume
             | Self::RecoverSkipped
-            | Self::WebSearchUsesAgent => Production::None,
+            | Self::WebSearchUsesAgent
+            | Self::ReopenDropsInstructions => Production::None,
         }
     }
 
     const fn router(self) -> nanocode::router_sim::Mutation {
         match self {
             Self::RoutedSessionIdDropped => nanocode::router_sim::Mutation::RoutedSessionIdDropped,
+            Self::ReopenDropsInstructions => {
+                nanocode::router_sim::Mutation::ReopenDropsInstructions
+            }
             _ => nanocode::router_sim::Mutation::None,
         }
     }
@@ -640,7 +648,8 @@ impl AntigravityMutation {
             | Self::SubscriptionReadyInvalidateRace
             | Self::SubscriptionStaleProject
             | Self::SubscriptionLoginReloadSkipped
-            | Self::SubscriptionHarnessResetSkipped => Types::None,
+            | Self::SubscriptionHarnessResetSkipped
+            | Self::ReopenDropsInstructions => Types::None,
         }
     }
 
@@ -1033,7 +1042,7 @@ fn refused() -> nanocode::process::ExecCommandResult {
     }
 }
 
-struct NoFiles;
+pub(crate) struct NoFiles;
 
 impl nanocode::process::FileHost for NoFiles {
     fn read<'a>(
@@ -1790,6 +1799,12 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     let (calls, errors) = user_rules::simulate(seed);
     stats.cases += 6;
     stats.epochs += 1;
+    stats.model_calls += calls;
+    digest = fnv(digest, &calls.to_le_bytes());
+    wrong.extend(errors);
+    let (calls, errors) = reopen::simulate(seed);
+    stats.cases += 1;
+    stats.epochs += 2;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);

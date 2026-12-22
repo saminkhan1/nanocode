@@ -3875,11 +3875,7 @@ impl DurableSession {
     #[must_use]
     pub fn facts(&self) -> Option<Arc<dyn crate::FactLog>> {
         let logs = StateStore::facts(&self.store)?;
-        let lineage = self
-            .described
-            .as_ref()
-            .or(self.stored.as_ref())
-            .map(|record| &record.lineage);
+        let lineage = self.known_record().map(|record| &record.lineage);
         let turns = crate::sim::mutated(crate::sim::Mutation::RestoredChildTakesTurns)
             || lineage.is_none_or(|lineage| {
                 lineage.parent_session_id.is_none()
@@ -4043,6 +4039,11 @@ impl DurableSession {
     #[must_use]
     pub const fn described_record(&self) -> Option<&crate::SessionRecord> {
         self.described.as_ref()
+    }
+
+    #[must_use]
+    pub fn known_record(&self) -> Option<&crate::SessionRecord> {
+        self.described.as_ref().or(self.stored.as_ref())
     }
 
     fn try_acquire_inline(
