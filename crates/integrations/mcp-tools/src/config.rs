@@ -217,6 +217,12 @@ impl McpServer {
     }
 
     #[must_use]
+    pub const fn resend_after_expiry(mut self, resend: bool) -> Self {
+        self.http.resend_after_expiry = resend;
+        self
+    }
+
+    #[must_use]
     pub const fn startup_timeout(mut self, timeout: Duration) -> Self {
         self.startup_timeout = timeout;
         self
