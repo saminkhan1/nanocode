@@ -856,6 +856,10 @@ mod store {
             Ok(())
         }
 
+        pub async fn delete(&self, id: &str) -> Result<bool> {
+            Ok(self.store.clone().delete_state(id).await?)
+        }
+
         pub fn with_reader<R: StateReader + 'static>(mut self, reader: R) -> Result<Self> {
             self.reader = Some(SessionReader::new(reader)?);
             Ok(self)

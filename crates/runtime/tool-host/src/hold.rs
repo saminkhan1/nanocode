@@ -331,25 +331,6 @@ mod provider {
         {
             Box::pin(self.judged(name, input, context))
         }
-
-        fn resumes(&self, name: &str) -> bool {
-            self.inner.resumes(name)
-        }
-
-        fn recover<'life0, 'life1, 'life2, 'async_trait>(
-            &'life0 self,
-            name: &'life1 str,
-            input: Value,
-            context: ToolContext<'life2>,
-        ) -> HostFuture<'async_trait, Option<ToolOutput>>
-        where
-            'life0: 'async_trait,
-            'life1: 'async_trait,
-            'life2: 'async_trait,
-            Self: 'async_trait,
-        {
-            self.inner.recover(name, input, context)
-        }
     }
 }
 

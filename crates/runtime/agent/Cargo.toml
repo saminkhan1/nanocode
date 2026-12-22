@@ -23,6 +23,7 @@ nanocode-process-contracts.workspace = true
 nanocode-sync.workspace = true
 nanocode-gatelog.workspace = true
 nanocode-gates.workspace = true
+nanocode-types-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
@@ -50,8 +51,19 @@ bench = false
 nanocode-executor.workspace = true
 nanocode-gatelog.workspace = true
 nanocode-gates.workspace = true
+nanocode-types-core.workspace = true
 nanocode-durability-core.workspace = true
+nanocode-store-sqlite.workspace = true
+nanocode-tool-host.workspace = true
+nanocode-tool-provider.workspace = true
+nanocode-tools.workspace = true
 serde_json.workspace = true
 
 [[test]]
 name = "gatelog_parity"
+
+[[test]]
+name = "gate_holds"
+
+[[test]]
+name = "session_log_delete"
