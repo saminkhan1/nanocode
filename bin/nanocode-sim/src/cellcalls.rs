@@ -1,6 +1,8 @@
 mod dropped;
 mod lazy;
+mod recovered;
 mod restart;
+mod withheld;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -36,7 +38,11 @@ use nanocode_code_mode_engine::{
 };
 use nanocode_sync::mpsc;
 use nanocode_sync::watch;
-use nanocode_tool_runtime::{SessionEnvironment, Tools, runtime::ToolRuntime};
+use nanocode_tool_runtime::{
+    SessionEnvironment, Tools,
+    effects::{EffectCall, EffectClass, EffectGate},
+    runtime::ToolRuntime,
+};
 use serde_json::{Value, json};
 
 use crate::{
@@ -56,6 +62,7 @@ const OVERLAP_TICK_NS: u64 = 1_000_000;
 const IDLE_SESSIONS: Range<u64> = 1..9;
 const CATALOG_TOOLS: Range<u64> = 1..400;
 const CATALOG_FIELDS: Range<u64> = 1..12;
+const GATED_CALLS: Range<u64> = 101..512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CellCallsMutation {
@@ -76,6 +83,8 @@ pub enum CellCallsMutation {
     FailureDropsDelivered,
     ForceRemote10sYield,
     RestartClosesLink,
+    NestedSkipsAfter,
+    KeepsRaw,
     CellsUngated,
     UnrecordedCallRuns,
     FailedSaveForgets,
@@ -94,7 +103,7 @@ pub enum CellCallsMutation {
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 32] = [
+    const ALL: [Self; 34] = [
         Self::None,
         Self::CrossResults,
         Self::RootRecoveryUnbound,
@@ -112,6 +121,8 @@ impl CellCallsMutation {
         Self::FailureDropsDelivered,
         Self::ForceRemote10sYield,
         Self::RestartClosesLink,
+        Self::NestedSkipsAfter,
+        Self::KeepsRaw,
         Self::CellsUngated,
         Self::UnrecordedCallRuns,
         Self::FailedSaveForgets,
@@ -154,6 +165,8 @@ impl CellCallsMutation {
             Self::FailureDropsDelivered => "failure_drops_delivered",
             Self::ForceRemote10sYield => "force_remote_10s_yield",
             Self::RestartClosesLink => "restart_closes_link",
+            Self::NestedSkipsAfter => "nested_skips_after",
+            Self::KeepsRaw => "keeps_raw",
             Self::CellsUngated => "cells_ungated",
             Self::UnrecordedCallRuns => "unrecorded_call_runs",
             Self::FailedSaveForgets => "failed_save_forgets",
@@ -1466,6 +1479,333 @@ fn idle_registry(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Resul
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Effect {
+    Before(String),
+    Ran(u64, String),
+    After(String),
+    Nested(String),
+}
+
+struct RecordedEffects {
+    seen: std::sync::mpsc::Sender<Effect>,
+}
+
+impl EffectGate for RecordedEffects {
+    fn effect(&self, _tool: &str) -> EffectClass {
+        EffectClass::External
+    }
+
+    fn before<'a>(&'a self, call: EffectCall<'a>) -> HostFuture<'a, Result<(), String>> {
+        let sent = self.seen.send(Effect::Before(call.call_id.to_owned()));
+        Box::pin(async move { sent.map_err(|error| error.to_string()) })
+    }
+
+    fn after<'a>(&'a self, call_id: &'a str, _output: &'a ToolOutput) -> HostFuture<'a, ()> {
+        let _ = self.seen.send(Effect::After(call_id.to_owned()));
+        Box::pin(async {})
+    }
+
+    fn after_nested<'a>(&'a self, call_id: &'a str, _output: &'a ToolOutput) -> HostFuture<'a, ()> {
+        let _ = self.seen.send(Effect::Nested(call_id.to_owned()));
+        Box::pin(async {})
+    }
+}
+
+struct RecordedCalls {
+    seen: std::sync::mpsc::Sender<Effect>,
+}
+
+impl nanocode_tool_runtime::FunctionHandler for RecordedCalls {
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        input: Value,
+        context: ToolContext<'a>,
+    ) -> HostFuture<'a, Result<Value, String>> {
+        let ran = input
+            .get("i")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| format!("{name} got no index: {input}"))
+            .and_then(|index| {
+                self.seen
+                    .send(Effect::Ran(index, context.call_id().to_owned()))
+                    .map(|()| index)
+                    .map_err(|error| error.to_string())
+            });
+        Box::pin(async move { ran.map(|index| json!({ "i": index })) })
+    }
+}
+
+fn nested_effects(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Result<(), String> {
+    nanocode_tool_runtime::sim::mutate(if mutation == CellCallsMutation::NestedSkipsAfter {
+        nanocode_tool_runtime::sim::Mutation::NestedSkipsAfter
+    } else {
+        nanocode_tool_runtime::sim::Mutation::None
+    });
+    let mut rng = Rng::derive(seed, "cell_calls_nested_effects");
+    let calls = rng.range(GATED_CALLS.start, GATED_CALLS.end);
+    let session = format!("cell-nested-effects-{seed}");
+    let (seen, effects) = std::sync::mpsc::channel();
+    let tool = nanocode_tool_runtime::FunctionTool::new(
+        "t".to_owned(),
+        "Tool t".to_owned(),
+        json!({ "type": "object", "properties": { "i": { "type": "integer" } } }),
+        Arc::new(RecordedCalls { seen: seen.clone() }),
+    );
+    let tools = Tools::builder()
+        .without_defaults()
+        .tool(tool)
+        .effect_gate(Arc::new(RecordedEffects { seen }))
+        .build()
+        .map_err(|error| format!("tools: {error}"))?;
+    let runtime = ToolRuntime::new_with_tools(std::env::temp_dir(), Vec::new(), &tools);
+    let mut spawned = Vec::new();
+    let code = format!("for (let i = 0; i < {calls}; i += 1) {{ await tools.t({{ i }}); }}");
+    let exec =
+        runtime.execute_code_owned(&code, cell_context(&session, &format!("{session}-exec")));
+    let mut exec = std::pin::pin!(exec);
+    let execution = spin(&mut exec, &mut spawned, clock)
+        .ok_or_else(|| "nested_effects: the exec never finished".to_owned())?
+        .map_err(|error| format!("nested_effects: the exec failed: {error}"))?;
+    if !execution.success {
+        return Err(format!(
+            "nested_effects: the exec of {calls} nested calls did not succeed"
+        ));
+    }
+    let effects = effects.try_iter().collect::<Vec<_>>();
+    let mut ids = HashSet::new();
+    for index in 0..calls {
+        let at = usize::try_from(index * 2).expect("an effect index fits in usize");
+        let (Some(Effect::Ran(ran, call_id)), Some(Effect::Nested(after))) =
+            (effects.get(at), effects.get(at + 1))
+        else {
+            return Err(format!(
+                "nested_effects: nested call {index} of {calls} was not seen by after_nested, alone, before the next was dispatched: {:?}",
+                effects.iter().skip(at).take(2).collect::<Vec<_>>()
+            ));
+        };
+        if *ran != index || after != call_id || !ids.insert(call_id.clone()) {
+            return Err(format!(
+                "nested_effects: nested call {index} of {calls} ran as {ran} under {call_id}, seen by after_nested as {after}"
+            ));
+        }
+    }
+    let want = usize::try_from(calls * 2).expect("an effect count fits in usize");
+    if effects.len() != want {
+        return Err(format!(
+            "nested_effects: {calls} nested calls recorded {} effects, want {want}: {:?}",
+            effects.len(),
+            effects.iter().skip(want).take(2).collect::<Vec<_>>()
+        ));
+    }
+    Ok(())
+}
+
+/// Withholds every odd-indexed result of `t`, and a cell's own output that carries `RAW-CELL`.
+struct Withholding;
+
+impl EffectGate for Withholding {
+    fn effect(&self, _tool: &str) -> EffectClass {
+        EffectClass::External
+    }
+
+    fn before<'a>(&'a self, _call: EffectCall<'a>) -> HostFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn after<'a>(&'a self, _call_id: &'a str, _output: &'a ToolOutput) -> HostFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn project<'a>(
+        &'a self,
+        _call_id: &'a str,
+        tool: &'a str,
+        output: &'a ToolOutput,
+    ) -> HostFuture<'a, Option<ToolOutput>> {
+        let text = serde_json::to_string(&output.output).unwrap_or_default();
+        let odd = output
+            .structured_result()
+            .get("i")
+            .and_then(Value::as_u64)
+            .is_some_and(|index| index % 2 == 1);
+        let withheld = match tool {
+            "t" => odd,
+            _ => text.contains("RAW-CELL"),
+        };
+        Box::pin(async move { withheld.then(|| ToolOutput::error(format!("WITHHELD-{tool}"))) })
+    }
+}
+
+/// What a gate projects replaces the output everywhere a model could read it: a top-level call's result, each
+/// nested call's result before the cell sees it (and in the cell's `nested_calls`), the cell's own output and each
+/// of its notifications, a cell's unread output when a cancel cuts it off, and a background job notice.
+fn projected_outputs(seed: u64, mutation: CellCallsMutation, clock: &Clock) -> Result<(), String> {
+    nanocode_tool_runtime::sim::mutate(if mutation == CellCallsMutation::KeepsRaw {
+        nanocode_tool_runtime::sim::Mutation::KeepsRaw
+    } else {
+        nanocode_tool_runtime::sim::Mutation::None
+    });
+    let mut rng = Rng::derive(seed, "cell_calls_projected_outputs");
+    let calls = rng.range(2, 40);
+    let session = format!("cell-projected-{seed}");
+    let (seen, _effects) = std::sync::mpsc::channel();
+    let tools = Tools::builder()
+        .without_defaults()
+        .tool(nanocode_tool_runtime::FunctionTool::new(
+            "t".to_owned(),
+            "Tool t".to_owned(),
+            json!({ "type": "object", "properties": { "i": { "type": "integer" } } }),
+            Arc::new(RecordedCalls { seen }),
+        ))
+        .effect_gate(Arc::new(Withholding))
+        .build()
+        .map_err(|error| format!("tools: {error}"))?;
+    let runtime = ToolRuntime::new_with_tools(std::env::temp_dir(), Vec::new(), &tools);
+    let mut spawned = Vec::new();
+    for index in [0_u64, 1] {
+        let input = serde_json::value::to_raw_value(&json!({ "i": index }))
+            .map_err(|error| error.to_string())?;
+        let context = cell_context(&session, &format!("{session}-top-{index}"));
+        let call = runtime.execute_tool(
+            "t",
+            nanocode_tool_runtime::ToolInput::Function(input),
+            context.as_context(),
+        );
+        let mut call = std::pin::pin!(call);
+        let output = spin(&mut call, &mut spawned, clock)
+            .ok_or("projected_outputs: a top-level call never finished")?
+            .map_err(|error| format!("projected_outputs: a top-level call failed: {error}"))?;
+        let text = serde_json::to_string(&output.output).unwrap_or_default();
+        if text.contains("WITHHELD-t") != (index == 1) {
+            return Err(format!(
+                "projected_outputs: top-level call {index} returned {text}"
+            ));
+        }
+    }
+    let code = format!(
+        "const out = []; for (let i = 0; i < {calls}; i += 1) {{ try {{ out.push(await tools.t({{ i }})); }} catch (e) {{ out.push(String(e)); }} }} text(JSON.stringify(out));"
+    );
+    let exec =
+        runtime.execute_code_owned(&code, cell_context(&session, &format!("{session}-exec")));
+    let mut exec = std::pin::pin!(exec);
+    let execution = spin(&mut exec, &mut spawned, clock)
+        .ok_or("projected_outputs: the exec never finished")?
+        .map_err(|error| format!("projected_outputs: the exec failed: {error}"))?;
+    let text = serde_json::to_string(&execution.output).unwrap_or_default();
+    let withheld = text.matches("WITHHELD-t").count();
+    let raw = (0..calls)
+        .filter(|index| text.contains(&format!("{{\\\"i\\\":{index}}}")))
+        .collect::<Vec<_>>();
+    let want = usize::try_from(calls / 2).expect("a call count fits in usize");
+    if withheld != want
+        || raw.iter().any(|index| index % 2 == 1)
+        || raw.len() + want != calls as usize
+    {
+        return Err(format!(
+            "projected_outputs: the cell saw {withheld} of {want} withheld results and raw results {raw:?}: {text}"
+        ));
+    }
+    let nested_raw = execution
+        .nested_calls
+        .iter()
+        .filter(|call| {
+            serde_json::to_string(&call.output)
+                .unwrap_or_default()
+                .contains("WITHHELD")
+        })
+        .count();
+    if nested_raw != want {
+        return Err(format!(
+            "projected_outputs: {nested_raw} of {want} withheld nested calls carry the replacement"
+        ));
+    }
+    let cell = runtime.execute_code_owned(
+        "text('RAW-CELL');",
+        cell_context(&session, &format!("{session}-raw")),
+    );
+    let mut cell = std::pin::pin!(cell);
+    let execution = spin(&mut cell, &mut spawned, clock)
+        .ok_or("projected_outputs: the raw cell never finished")?
+        .map_err(|error| format!("projected_outputs: the raw cell failed: {error}"))?;
+    let text = serde_json::to_string(&execution.output).unwrap_or_default();
+    if text.contains("RAW-CELL") || !text.contains("WITHHELD-exec") || execution.success {
+        return Err(format!(
+            "projected_outputs: a withheld cell returned {text}"
+        ));
+    }
+    let noted = runtime.execute_code_owned(
+        "notify('RAW-CELL note'); text('noted');",
+        cell_context(&session, &format!("{session}-note")),
+    );
+    let mut noted = std::pin::pin!(noted);
+    let execution = spin(&mut noted, &mut spawned, clock)
+        .ok_or("projected_outputs: the notifying cell never finished")?
+        .map_err(|error| format!("projected_outputs: the notifying cell failed: {error}"))?;
+    let notes = execution
+        .notifications
+        .iter()
+        .map(|note| note.text.as_str())
+        .collect::<Vec<_>>();
+    if notes != ["WITHHELD-exec"]
+        || !serde_json::to_string(&execution.output)
+            .unwrap_or_default()
+            .contains("noted")
+    {
+        return Err(format!(
+            "projected_outputs: a withheld notification reached the model as {notes:?}"
+        ));
+    }
+    let yielded = runtime.execute_code_owned(
+        "yield_control(); text('RAW-CELL partial'); await new Promise(() => {});",
+        cell_context(&session, &format!("{session}-cut")),
+    );
+    let mut yielded = std::pin::pin!(yielded);
+    spin(&mut yielded, &mut spawned, clock)
+        .ok_or("projected_outputs: the yielding cell never yielded")?
+        .map_err(|error| format!("projected_outputs: the yielding cell failed: {error}"))?;
+    let control = runtime.control();
+    let mut terminated = Terminated::default();
+    {
+        let cancel = control.cancel_with_updates(&mut terminated);
+        let mut cancel = std::pin::pin!(cancel);
+        spin(&mut cancel, &mut spawned, clock)
+            .ok_or("projected_outputs: the cancel never finished")?;
+    }
+    if terminated.0.len() != 1 || terminated.0.iter().any(|output| output != "WITHHELD-exec") {
+        return Err(format!(
+            "projected_outputs: a cut-off cell handed back {:?}",
+            terminated.0
+        ));
+    }
+    let notices = runtime.projected_notices(
+        &session,
+        vec!["RAW-CELL done".to_owned(), "done".to_owned()],
+    );
+    let mut notices = std::pin::pin!(notices);
+    let notices = spin(&mut notices, &mut spawned, clock)
+        .ok_or("projected_outputs: notices never projected")?;
+    if notices != ["WITHHELD-notice", "done"] {
+        return Err(format!(
+            "projected_outputs: background job notices reached the model as {notices:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// The partial output of each cell a cancel cut off.
+#[derive(Default)]
+struct Terminated(Vec<String>);
+
+impl CodeModeObserver for Terminated {
+    fn update(&mut self, _update: CodeModeUpdate<'_>) {}
+
+    fn cell_terminated(&mut self, _origin_call_id: &str, output: &str) {
+        self.0.push(output.to_owned());
+    }
+}
+
 fn nested_call(start: u64, ticks: u64) -> NestedToolCall {
     NestedToolCall {
         call_id: String::new(),
@@ -1815,6 +2155,9 @@ fn runtime_checks(seed: u64, mutation: CellCallsMutation) -> Result<(), String> 
         mutate_code_mode(CodeModeMutation::None);
         checked
     });
+    let gated = clocked(seed, |clock| nested_effects(seed, mutation, clock));
+    let projected = clocked(seed, |clock| projected_outputs(seed, mutation, clock));
+    let recovered = clocked(seed, |clock| recovered::recovered_outputs(seed, mutation, clock));
     embedded
         .and_then(|()| admitted)
         .and_then(|()| observed)
@@ -1827,6 +2170,10 @@ fn runtime_checks(seed: u64, mutation: CellCallsMutation) -> Result<(), String> 
         .and_then(|()| remote_restart)
         .and_then(|()| lazy)
         .and_then(|()| dropped)
+        .and_then(|()| gated)
+        .and_then(|()| projected)
+        .and_then(|()| recovered)
+        .and_then(|()| withheld::turns(seed, mutation))
 }
 
 pub fn judge(

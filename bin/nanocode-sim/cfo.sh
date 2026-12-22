@@ -501,6 +501,7 @@ default_table='
 1 canary_antigravity_subscription_stale_project canary:8 --scenario antigravity_durable --mutation antigravity_subscription_stale_project
 1 canary_antigravity_subscription_login_reload_skipped canary:8 --scenario antigravity_durable --mutation antigravity_subscription_login_reload_skipped
 1 canary_antigravity_subscription_harness_reset_skipped canary:8 --scenario antigravity_durable --mutation antigravity_subscription_harness_reset_skipped
+1 canary_antigravity_reopen_drops_instructions canary:8 --scenario antigravity_durable --mutation antigravity_reopen_drops_instructions
 4 antigravity_durable_gatelog pass --scenario antigravity_durable --policy gatelog
 2 antigravity_durable_gatelog_twice pass --scenario antigravity_durable --policy gatelog --twice
 4 inbox_stress pass --scenario inbox_stress
@@ -637,6 +638,8 @@ default_table='
 1 canary_cell_calls_late_drain canary:8 --scenario cell_calls --mutation begin_turn_drains_late
 1 canary_cell_calls_term_offset canary:8 --scenario cell_calls --mutation finished_advances_returned
 1 canary_cell_calls_load_wait canary:8 --scenario cell_calls --mutation concurrent_load_skips_wait
+1 canary_cell_calls_nested_skips_after canary:8 --scenario cell_calls --mutation nested_skips_after
+1 canary_cell_calls_keeps_raw canary:8 --scenario cell_calls --mutation keeps_raw
 4 nested_meta pass --scenario nested_meta
 1 nested_meta_twice pass --scenario nested_meta --twice
 1 canary_nested_meta_forgets_written canary:8 --scenario nested_meta --mutation forgets_written
