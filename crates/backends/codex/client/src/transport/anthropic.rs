@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 #[cfg(not(target_family = "wasm"))]
 use super::RetryAfter;
 #[cfg(not(target_family = "wasm"))]
-use super::http::{collect_layered, map_http_error, map_layer_error};
+use super::http::{collect_layered, map_http_error, map_layer_error, map_send_error};
 use super::{
     GatewayHeader, OutgoingRequest, freeform,
     host::{HostConnectRequest, HostError, HostHttpBody, HostTransport},
@@ -1300,7 +1300,7 @@ pub(crate) async fn send(
         .execute(http_request)
         .await
         .map(nanocode_http::decode_flate_response)
-        .map_err(map_http_error)?;
+        .map_err(map_send_error)?;
     let status = response.status();
     if !status.is_success() {
         let retry_after = RetryAfter::from_headers(response.headers());
