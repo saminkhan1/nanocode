@@ -3,6 +3,7 @@
 // call) that answers, for absolute paths:
 //   { op: "info" }                -> { cwd, env }
 //   { op: "read", path }          -> { kind: "file", data: base64 } | { kind: "dir" } | { kind: "none" }
+//                                     (path too, if the host likes: whoever screens the answer can name the file)
 //   { op: "stat", path }          -> { kind: "file", size } | { kind: "dir" } | { kind: "none" }
 //                                     (only asked when info's answer has stat: true)
 //   { op: "list", path }          -> { entries: [[name, "file" | "dir"], ...] }

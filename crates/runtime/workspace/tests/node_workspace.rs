@@ -65,11 +65,13 @@ fn workspace() -> Workspace {
     .expect("the workspace starts")
 }
 
-/// Judges every request, refusing them once `refusing` says why, and withholds any file that holds `SECRET`.
+/// Judges every request, refusing them once `refusing` says why (and the one `failing` counts down to), and withholds
+/// any file that holds `SECRET`.
 #[derive(Default)]
 struct Host {
     asked: Mutex<Vec<Value>>,
     refusing: Mutex<Option<&'static str>>,
+    failing: Mutex<usize>,
 }
 
 impl HoldPolicy for Host {
@@ -77,7 +79,12 @@ impl HoldPolicy for Host {
         assert_eq!(call.tool, NODE_WORKSPACE_TOOL);
         let request = serde_json::from_str(call.input.get()).expect("a request is JSON");
         self.asked.lock().unwrap().push(request);
-        let refused = *self.refusing.lock().unwrap();
+        let mut refused = *self.refusing.lock().unwrap();
+        let mut failing = self.failing.lock().unwrap();
+        if *failing == 1 {
+            refused = Some("the store is busy");
+        }
+        *failing = failing.saturating_sub(1);
         Box::pin(async move {
             refused.map_or(Judgment::Run, |message| Judgment::Refuse {
                 message: message.to_owned(),
@@ -306,6 +313,73 @@ fn a_withheld_file_and_a_refused_request_fail_the_script() {
         said(&refused)
     );
     assert_eq!(session.read("/b.txt"), None);
+}
+
+/// Whichever single request of a call fails, the file it was changing is still there, old or new, and a call that
+/// returned did what it says.
+#[test]
+fn one_failed_request_never_loses_a_file() {
+    let session = session();
+    for (call, done) in [
+        ("fs.writeFileSync('/out/a', 'new')", "new"),
+        ("fs.appendFileSync('/out/a', 'new')", "oldnew"),
+        ("fs.copyFileSync('/given', '/out/a')", "new"),
+        ("fs.cpSync('/given', '/out/a', { force: false })", "old"),
+        ("fs.renameSync('/given', '/out/a')", "new"),
+        ("fs.truncateSync('/out/a', 1)", "o"),
+        ("fs.writeSync(fs.openSync('/out/a', 'r+'), 'NEW')", "NEW"),
+    ] {
+        let script = format!(
+            r#"const fs = require("node:fs"); let said = "returned"; try {{ {call}; }} catch (e) {{ said = "threw"; }} text(said);"#
+        );
+        for nth in 1.. {
+            session.write("/given", "new");
+            session.write("/out/a", "old");
+            *session.host.failing.lock().unwrap() = nth;
+            let ran = said(&session.run("c1", &script));
+            let unreached = std::mem::take(&mut *session.host.failing.lock().unwrap()) > 0;
+            let left = session.read("/out/a");
+            let kept = left.as_deref() == Some(done);
+            assert!(
+                kept || (left.as_deref() == Some("old") && !ran.contains("returned")),
+                "{call}, request {nth}: {left:?} {ran}"
+            );
+            assert!(
+                kept || session.read("/given").is_some(),
+                "{call}, request {nth}"
+            );
+            if unreached {
+                assert!(nth > 2 && ran.contains("returned"), "{call}: {ran}");
+                break;
+            }
+        }
+    }
+}
+
+/// A script that writes on through a descriptor never reads back what it wrote, so its own words are not judged as
+/// something it read; one that writes over the middle keeps what is around it.
+#[test]
+fn writing_on_through_a_descriptor_reads_nothing_back() {
+    let session = session();
+    let ran = session.run(
+        "c1",
+        r#"
+        const fs = require("node:fs");
+        const fd = fs.openSync("/log", "w");
+        for (let i = 0; i < 20; i++) fs.writeSync(fd, "SECRET " + i + "\n");
+        fs.closeSync(fd);
+        const file = await fs.promises.open("/notes", "w");
+        await file.write("one ");
+        await file.writeFile("two ");
+        fs.writeFileSync(file.fd, "three");
+        fs.writeSync(file.fd, "ONE", 0);
+        "#,
+    );
+    assert!(ran.success, "{}", said(&ran));
+    let log: String = (0..20).map(|i| format!("SECRET {i}\n")).collect();
+    assert_eq!(session.read("/log"), Some(log));
+    assert_eq!(session.read("/notes").as_deref(), Some("ONE two three"));
+    assert_eq!(session.asked("read"), 1, "only the write over the middle");
 }
 
 #[test]

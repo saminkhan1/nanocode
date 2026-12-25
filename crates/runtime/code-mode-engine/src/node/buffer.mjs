@@ -55,35 +55,7 @@ function encodingOf(encoding) {
 }
 
 function utf8Encode(string) {
-  const out = new Uint8Array(utf8Length(string));
-  let at = 0;
-  for (let i = 0; i < string.length; i++) {
-    let code = string.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff && i + 1 < string.length) {
-      const next = string.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
-        i++;
-      }
-    }
-    if (code >= 0xd800 && code <= 0xdfff) code = 0xfffd;
-    if (code < 0x80) {
-      out[at++] = code;
-    } else if (code < 0x800) {
-      out[at++] = 0xc0 | (code >> 6);
-      out[at++] = 0x80 | (code & 63);
-    } else if (code < 0x10000) {
-      out[at++] = 0xe0 | (code >> 12);
-      out[at++] = 0x80 | ((code >> 6) & 63);
-      out[at++] = 0x80 | (code & 63);
-    } else {
-      out[at++] = 0xf0 | (code >> 18);
-      out[at++] = 0x80 | ((code >> 12) & 63);
-      out[at++] = 0x80 | ((code >> 6) & 63);
-      out[at++] = 0x80 | (code & 63);
-    }
-  }
-  return out;
+  return new TextEncoder().encode(string);
 }
 
 function utf8Length(string) {
@@ -101,50 +73,7 @@ function utf8Length(string) {
 }
 
 function utf8Decode(bytes, start, end) {
-  const parts = [];
-  let chunk = [];
-  let i = start;
-  while (i < end) {
-    const byte = bytes[i];
-    let code = 0xfffd;
-    let size = 1;
-    if (byte < 0x80) {
-      code = byte;
-    } else if (byte >= 0xc2 && byte <= 0xf4) {
-      const need = byte < 0xe0 ? 1 : byte < 0xf0 ? 2 : 3;
-      let lower = 0x80;
-      let upper = 0xbf;
-      if (byte === 0xe0) lower = 0xa0;
-      else if (byte === 0xed) upper = 0x9f;
-      else if (byte === 0xf0) lower = 0x90;
-      else if (byte === 0xf4) upper = 0x8f;
-      let value = byte & (need === 1 ? 0x1f : need === 2 ? 0x0f : 0x07);
-      let seen = 0;
-      while (seen < need) {
-        const next = bytes[i + 1 + seen];
-        if (i + 1 + seen >= end || next < lower || next > upper) break;
-        value = (value << 6) | (next & 0x3f);
-        lower = 0x80;
-        upper = 0xbf;
-        seen++;
-      }
-      if (seen === need) code = value;
-      size = 1 + seen;
-    }
-    if (code > 0xffff) {
-      code -= 0x10000;
-      chunk.push(0xd800 + (code >> 10), 0xdc00 + (code & 0x3ff));
-    } else {
-      chunk.push(code);
-    }
-    i += size;
-    if (chunk.length >= 8192) {
-      parts.push(String.fromCharCode.apply(null, chunk));
-      chunk = [];
-    }
-  }
-  parts.push(String.fromCharCode.apply(null, chunk));
-  return parts.join("");
+  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(new Uint8Array(bytes.buffer, bytes.byteOffset + start, Math.max(0, end - start)));
 }
 
 function base64Decode(string) {
@@ -350,7 +279,8 @@ class Buffer extends Uint8Array {
       const source = fromObject(value);
       if (source !== undefined) {
         const out = new Buffer(source.length >>> 0);
-        for (let i = 0; i < out.length; i++) out[i] = source[i];
+        if (source instanceof Uint8Array) out.set(source);
+        else for (let i = 0; i < out.length; i++) out[i] = source[i];
         return out;
       }
     }

@@ -353,11 +353,13 @@ function lookup(path, syscall) {
   return node;
 }
 
+// Undefined only for a path that is not there: a lookup that failed says nothing about the file.
 function find(path) {
   try {
     return lookup(path, "stat");
-  } catch {
-    return undefined;
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined;
+    throw error;
   }
 }
 
@@ -390,7 +392,7 @@ function encodingOf(options, fallback) {
 
 function bytesOf(data, encoding) {
   if (typeof data === "string") return Buffer.from(data, encoding ?? "utf8");
-  if (data instanceof Uint8Array) return Uint8Array.from(data);
+  if (data instanceof Uint8Array) return new Uint8Array(data);
   if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
   throw codedError(TypeError, "ERR_INVALID_ARG_TYPE", "The \"data\" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received " + (data === null ? "null" : typeof data));
 }
@@ -801,10 +803,10 @@ function copyFileSync(from, to, mode = 0) {
   if (existing !== undefined && (mode & constants.COPYFILE_EXCL)) throw fsError("EEXIST", "copyfile", shownFrom, shown);
   if (existing?.kind === "dir") throw fsError("EISDIR", "copyfile", shownFrom, shown);
   if (existing !== undefined) {
-    existing.data = Uint8Array.from(node.data);
+    existing.data = new Uint8Array(node.data);
     touch(existing);
   } else {
-    parent.entries.set(name, file(Uint8Array.from(node.data), node.mode));
+    parent.entries.set(name, file(new Uint8Array(node.data), node.mode));
     touch(parent);
   }
 }
@@ -822,7 +824,7 @@ function cpSync(from, to, options) {
     for (const name of node.entries.keys()) cpSync(toPath(from) + "/" + name, toPath(to) + "/" + name, options);
     return;
   }
-  if (existsSync(to) && options?.force === false) {
+  if (options?.force === false && find(to) !== undefined) {
     if (options?.errorOnExist) throw fsError("EEXIST", "cp", toPath(to));
     return;
   }
@@ -949,7 +951,10 @@ function writeAt(entry, bytes, position) {
     return bytes.length;
   }
   const start = typeof position === "number" ? position : entry.position ?? node.data.length;
-  if (node.live) {
+  if (node.live && start === sizeOf(node)) {
+    // At the file's end, nothing it holds is needed.
+    appendRemote(node.path, bytes);
+  } else if (node.live) {
     // Over what the workspace holds now: bytes others wrote around this range stay.
     const current = node.data;
     const out = new Uint8Array(Math.max(current.length, start + bytes.length));
