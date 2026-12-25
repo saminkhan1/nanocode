@@ -85,7 +85,7 @@ pub async fn answer(
                 Ok(stat) if op == "stat" => Ok(json!({ "kind": "file", "size": stat.size })),
                 Ok(_) => {
                     let bytes = files.read(at, read_max).get().await.map_err(failed)?;
-                    Ok(json!({ "kind": "file", "data": STANDARD.encode(&bytes) }))
+                    Ok(json!({ "kind": "file", "path": path, "data": STANDARD.encode(&bytes) }))
                 }
             };
         }
