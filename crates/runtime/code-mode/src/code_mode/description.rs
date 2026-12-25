@@ -155,6 +155,8 @@ pub struct ExecLayout {
     pub heading: Option<Arc<str>>,
     pub undeclared: Arc<[String]>,
     pub headless: bool,
+    /// What `node:fs` does here, when it is not a tree in memory: a verb phrase.
+    pub node_workspace: Option<Arc<str>>,
     pub omit_copy: bool,
 }
 
@@ -260,6 +262,13 @@ pub(super) fn exec_description_for(
         description = description.replacen(
             "- Cells run in a strict-mode JavaScript engine with a subset of Node's built-in modules and no npm: `require` and `import()` load `node:path`, `node:crypto`, `node:zlib`, `node:util`, `node:url`, `node:events` and `node:os`, among others, and any module they do not have throws. `child_process` cannot start processes, and `node:fs` is an in-memory tree that ends with the cell unless the host connects its workspace. Assigning to an undeclared name throws.",
             "- Cells run in a strict-mode JavaScript engine with no Node, no file system, no network access and no console. Assigning to an undeclared name throws.",
+            1,
+        );
+    }
+    if let Some(does) = &layout.node_workspace {
+        description = description.replacen(
+            "`node:fs` is an in-memory tree that ends with the cell unless the host connects its workspace",
+            &format!("`node:fs` {does}"),
             1,
         );
     }

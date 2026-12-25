@@ -117,6 +117,13 @@ pub const AUTO: &str = "auto";
 
 pub const COPY_HOST_TOOL: &str = "__nanocode_copy";
 
+/// The host tool a cell's `node:fs` asks for the workspace it runs in (`ToolsBuilder::node_workspace`). It is the
+/// cell's file system, not a call of the script: no catalog, notice, count or event of the cell shows it.
+pub const NODE_WORKSPACE_TOOL: &str = "__nanocode_node_workspace";
+
+/// The prelude that connects a cell's `node:fs` to [`NODE_WORKSPACE_TOOL`].
+pub const NODE_WORKSPACE_PRELUDE: &str = "globalThis.__nanocodeNodeWorkspace = (request) => callSync(\"__nanocode_node_workspace\", request);";
+
 pub trait HandCalls: Send + Sync + 'static {
     fn here(&self, hand: &str) -> bool;
 

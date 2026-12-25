@@ -937,6 +937,7 @@ fn check_code_mode_exec_desc_platform_drift(
         undeclared: Arc::from([]),
         headless,
         omit_copy,
+        node_workspace: None,
     };
     let defs = vec![
         StubTool::new(

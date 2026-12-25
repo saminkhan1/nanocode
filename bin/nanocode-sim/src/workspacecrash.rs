@@ -64,7 +64,6 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Write as _,
     future::Future,
-    io::ErrorKind,
     ops::Range,
     pin::Pin,
     process::ExitCode,
@@ -85,7 +84,6 @@ use nanocode_shell::{
     SHA256_BYTES, Script, Shell, Stat, WholeFile, Write, Wrote,
 };
 use nanocode_sync::{Atom, Vector};
-use nanocode_sys::base64::STANDARD;
 use nanocode_workspace_fs::{
     Batch, Blob, Caps, Digest, Failure, Manifest, MemStore, Store, WorkspaceFs,
     sim::{self as fs_sim, Mutation as FsRule},
@@ -938,129 +936,12 @@ async fn answer(files: &Rc<dyn FileSystem>, input: &Value) -> Result<Value, Stri
         .map_err(|error| error.to_string())
 }
 
-/// Makes path and every directory above it that is missing.
-async fn mkdir_all(files: &Rc<dyn FileSystem>, path: &[u8]) -> std::io::Result<()> {
-    let mut at = Vec::with_capacity(path.len());
-    for part in path
-        .split(|&byte| byte == b'/')
-        .filter(|part| !part.is_empty())
-    {
-        at.push(b'/');
-        at.extend_from_slice(part);
-        match files.stat(&at, true).get().await {
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                files.mkdir(&at, 0o755).get().await?;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
-
-fn under(dir: &[u8], name: &[u8]) -> Vec<u8> {
-    let mut path = dir.to_vec();
-    if !path.ends_with(b"/") {
-        path.push(b'/');
-    }
-    path.extend_from_slice(name);
-    path
-}
-
-/// Removes path and everything under it; a missing path is fine.
-async fn remove_all(files: &Rc<dyn FileSystem>, path: &[u8]) -> std::io::Result<()> {
-    let mut stack = vec![(path.to_vec(), false)];
-    while let Some((at, listed)) = stack.pop() {
-        let stat = match files.stat(&at, false).get().await {
-            Ok(stat) => stat,
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        if stat.kind != Kind::Dir {
-            files.remove(&at, Remove::File).get().await?;
-        } else if listed {
-            files.remove(&at, Remove::Dir).get().await?;
-        } else {
-            let names = files.list(&at).get().await?;
-            stack.push((at.clone(), true));
-            stack.extend(names.iter().map(|name| (under(&at, name), false)));
-        }
-    }
-    Ok(())
-}
-
-/// Answers one call a cell's node:fs makes to its connected workspace (the
-/// protocol node:internal/workspace documents) over files, as a host's
-/// synchronous provider does.
+/// Answers one call a cell's node:fs makes to its connected workspace over
+/// files, as a host's synchronous provider does.
 async fn bridge(files: &Rc<dyn FileSystem>, input: &Value) -> Result<Value, String> {
-    let field = |name: &str| input.get(name).and_then(Value::as_str).unwrap_or_default();
-    let failed = |error: std::io::Error| error.to_string();
-    let path = field("path").as_bytes();
-    match field("op") {
-        "info" => Ok(json!({ "cwd": ROOT, "env": {}, "append": true })),
-        "read" => match files.stat(path, true).get().await {
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(json!({ "kind": "none" })),
-            Err(error) => Err(failed(error)),
-            Ok(stat) if stat.kind == Kind::Dir => Ok(json!({ "kind": "dir" })),
-            Ok(_) => {
-                let bytes = files.read(path, u64::MAX).get().await.map_err(failed)?;
-                Ok(json!({ "kind": "file", "data": STANDARD.encode(&bytes) }))
-            }
-        },
-        "list" => {
-            let mut entries = Vec::new();
-            for name in files.list(path).get().await.map_err(failed)? {
-                let stat = files
-                    .stat(&under(path, &name), true)
-                    .get()
-                    .await
-                    .map_err(failed)?;
-                let kind = if stat.kind == Kind::Dir {
-                    "dir"
-                } else {
-                    "file"
-                };
-                entries.push(json!([String::from_utf8_lossy(&name), kind]));
-            }
-            Ok(json!({ "entries": entries }))
-        }
-        "write" => {
-            let data = STANDARD
-                .decode(field("data"))
-                .map_err(|error| error.to_string())?;
-            files
-                .write(path, &data, Write::Replace)
-                .get()
-                .await
-                .map_err(failed)?;
-            Ok(json!({}))
-        }
-        "append" => {
-            let data = STANDARD
-                .decode(field("data"))
-                .map_err(|error| error.to_string())?;
-            files
-                .write(path, &data, Write::Append)
-                .get()
-                .await
-                .map_err(failed)?;
-            Ok(json!({}))
-        }
-        "mkdir" => mkdir_all(files, path)
-            .await
-            .map(|()| json!({}))
-            .map_err(failed),
-        "remove" => remove_all(files, path)
-            .await
-            .map(|()| json!({}))
-            .map_err(failed),
-        "rename" => files
-            .rename(field("from").as_bytes(), field("to").as_bytes())
-            .get()
-            .await
-            .map(|()| json!({}))
-            .map_err(failed),
-        other => Err(format!("no workspace op {other}")),
+    match input["op"].as_str() {
+        Some("info") => Ok(json!({ "cwd": ROOT, "env": {}, "append": true, "stat": true })),
+        _ => nanocode_workspace::node::answer(files, u64::MAX, input).await,
     }
 }
 

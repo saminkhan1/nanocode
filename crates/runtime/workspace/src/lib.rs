@@ -1,6 +1,7 @@
 mod cells;
 mod host;
 mod machine;
+pub mod node;
 pub mod sim;
 mod stream;
 mod worker;
@@ -13,6 +14,7 @@ use nanocode_sync::{oneshot, unbounded};
 pub use cells::WorkspaceHost;
 pub use machine::Platform;
 pub use nanocode_shell::{Changes, Ended, Kind, Limit, Ran};
+pub use node::NodeWorkspace;
 pub use stream::Uploading;
 
 use worker::Job;
@@ -118,6 +120,11 @@ impl Workspace {
         env.append(&mut command.env);
         command.env = env;
         self.ask(|reply| Job::Run(command, reply)).await
+    }
+
+    /// Answers one request a cell's `node:fs` makes of this workspace ([`node::answer`]).
+    pub async fn node(&self, request: serde_json::Value) -> Result<serde_json::Value, String> {
+        self.ask(|reply| Job::Node(request, reply)).await
     }
 
     async fn ask<T>(

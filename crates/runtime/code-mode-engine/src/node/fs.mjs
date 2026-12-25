@@ -96,10 +96,27 @@ function fetchRemote(path) {
   let answer = snapshot?.get(path);
   if (answer === undefined) {
     const raw = ask({ op: "read", path });
-    answer = raw.kind === "file" ? { kind: "file", bytes: new Uint8Array(Buffer.from(raw.data ?? "", "base64")) } : { kind: raw.kind === "dir" ? "dir" : "none" };
+    answer = raw.kind === "file" ? { kind: "file", bytes: Uint8Array.fromBase64(raw.data ?? "") } : { kind: raw.kind === "dir" ? "dir" : "none" };
     snapshot?.set(path, answer);
   }
   return answer;
+}
+
+// What is at path, without its bytes when the host can say (its info says stat: true): looking a
+// name up or listing a directory reads no file.
+function statRemote(path) {
+  const key = "\0stat:" + path;
+  let answer = snapshot?.get(path) ?? snapshot?.get(key);
+  if (answer === undefined) {
+    if (workspace()?.stat !== true) return fetchRemote(path);
+    answer = ask({ op: "stat", path });
+    snapshot?.set(key, answer);
+  }
+  return answer;
+}
+
+function sizeOf(node) {
+  return (node.live ? statRemote(node.path).size : undefined) ?? node.data.length;
 }
 
 function listRemote(path) {
@@ -119,7 +136,7 @@ function tell(request) {
 }
 
 function writeRemote(path, bytes) {
-  tell({ op: "write", path, data: Buffer.from(bytes).toString("base64") });
+  tell({ op: "write", path, data: bytes.toBase64() });
   snapshot?.set(path, { kind: "file", bytes });
 }
 
@@ -127,7 +144,7 @@ function writeRemote(path, bytes) {
 // says append: true appends in one step; otherwise read, extend and write back.
 function appendRemote(path, bytes) {
   if (workspace()?.append === true) {
-    tell({ op: "append", path, data: Buffer.from(bytes).toString("base64") });
+    tell({ op: "append", path, data: bytes.toBase64() });
     return;
   }
   const answer = fetchRemote(path);
@@ -183,7 +200,7 @@ class RemoteEntries extends Map {
     const cached = super.get(name);
     if (fresh(cached)) return;
     const path = under(this.path, name);
-    const kind = fetchRemote(path).kind;
+    const kind = statRemote(path).kind;
     if (kind === "file") {
       if (!(cached?.live && cached.kind === "file")) super.set(name, liveFile(path));
     } else if (kind === "dir") {
@@ -393,7 +410,7 @@ class Stats {
     this.rdev = 0;
     this.blksize = 4096;
     this.ino = node.ino;
-    this.size = node.kind === "file" ? node.data.length : 4096;
+    this.size = node.kind === "file" ? sizeOf(node) : 4096;
     this.blocks = Math.ceil(this.size / 512);
     this.atimeMs = node.atime;
     this.mtimeMs = node.mtime;

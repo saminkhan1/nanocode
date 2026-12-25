@@ -101,11 +101,11 @@ use nanocode_sync::{Notify, mpsc, oneshot, watch};
 use nanocode_trace::{Instrument, info_span};
 
 use super::{ToolContext, ToolOutput, ToolOutputBody, ToolOutputContent};
-use crate::embedded::OwnedToolContext;
 pub use crate::embedded::{
     CodeModeCell, CodeModeExecution, CodeModeNotification, CodeModeObserver, CodeModeUpdate,
     NestedToolCall,
 };
+use crate::embedded::{NODE_WORKSPACE_TOOL, OwnedToolContext};
 pub use crate::{CodeModeToolObservation, CodeModeToolset};
 pub use local::LocalCells;
 pub use nanocode_cell_journal::JournalEntry;
@@ -437,7 +437,7 @@ impl CellWatch {
     }
 
     fn settled(&mut self, call: &NestedToolCall, now: Instant) -> Watched {
-        let Some(guard) = self.guard else {
+        let Some(guard) = self.guard.filter(|_| call.name != NODE_WORKSPACE_TOOL) else {
             return Watched::Quiet;
         };
         let value = &call.structured_result;
@@ -702,6 +702,10 @@ impl CodeModeRuntime {
     fn with_stored(mut self, stored: Arc<Atom<HashMap<String, Arc<RawValue>>>>) -> Self {
         self.stored = stored;
         self
+    }
+
+    pub fn set_prelude(&mut self, prelude: impl Into<Arc<str>>) {
+        self.prelude = Some(prelude.into());
     }
 
     pub fn set_journals(&mut self, journals: CellJournals) {
@@ -3210,15 +3214,23 @@ impl CellCalls<'_, '_> {
         let (journaled, persists) = self.journaled(id, &nested_call_id, &name, &input, host);
         let started = nanocode_platform::now();
         let input = Arc::new(input);
-        let admitted = self.unlogged.admit(&name);
-        let logged = admitted <= LOGGED_NESTED_CALLS_PER_TOOL;
+        // The cell's own file system: not a call of the script, so nothing says it was one.
+        let silent = host && name == NODE_WORKSPACE_TOOL;
+        let admitted = if silent {
+            0
+        } else {
+            self.unlogged.admit(&name)
+        };
+        let logged = !silent && admitted <= LOGGED_NESTED_CALLS_PER_TOOL;
         let how = match self.limits.guard {
             _ if recovering => Nested::Recover,
             Some(guard) if admitted > guard.calls_per_tool => Nested::Refuse(guard.calls_per_tool),
             _ => Nested::Run,
         };
         let gating = self.gating(how, &name);
-        self.announce(id, nested_call_id, &name, &input, (started, logged));
+        if !silent {
+            self.announce(id, nested_call_id, &name, &input, (started, logged));
+        }
         if persists {
             self.unstarted.fetch_add(1, Ordering::AcqRel);
         }
@@ -3786,10 +3798,9 @@ impl EmbeddedHost {
         } = completed;
         let success = call.success;
 
-        let logged = pending_receipts
-            .calls
-            .remove(&id)
-            .is_none_or(|pending| pending.logged);
+        let pending = pending_receipts.calls.remove(&id);
+        let silent = pending.is_none() && call.name == NODE_WORKSPACE_TOOL;
+        let logged = pending.is_none_or(|pending| pending.logged);
         call.input = Arc::unwrap_or_clone(input);
         call.settled_after_script = !running;
         let receipts = if running || crate::sim::mutated(crate::sim::Mutation::BindsPostCell) {
@@ -3803,16 +3814,18 @@ impl EmbeddedHost {
                 HostFailure::new(format!("failed to encode Code Mode tool result: {error}"))
             })?,
         };
-        let _ = pending_receipts
-            .updates
-            .send(CellUpdate::NestedCall(ObservedNestedCall {
-                id,
-                call,
-                process_trace,
-                delivered: false,
-                logged,
-                receipts,
-            }));
+        if !silent {
+            let _ = pending_receipts
+                .updates
+                .send(CellUpdate::NestedCall(ObservedNestedCall {
+                    id,
+                    call,
+                    process_trace,
+                    delivered: false,
+                    logged,
+                    receipts,
+                }));
+        }
         if let Some(record) = record {
             let kept = record.update(|status| {
                 if !held {
