@@ -1793,11 +1793,15 @@ dependencies = [
  "nanocode-bytes",
  "nanocode-code-mode",
  "nanocode-digest",
+ "nanocode-executor",
  "nanocode-hands",
  "nanocode-platform",
  "nanocode-process-contracts",
  "nanocode-shell",
  "nanocode-sync",
+ "nanocode-sys",
+ "nanocode-tool-host",
+ "nanocode-workspace-fs",
  "serde_json",
 ]
 

@@ -833,8 +833,14 @@ impl NativeToolRuntime {
             tools.process_route_store.clone(),
             tools.runner_pool.as_ref(),
         );
+        registry.node_workspace.clone_from(&tools.node_workspace);
         if let Some(holds) = tools.holds() {
             registry.hold(&holds);
+        }
+        if let Some(tool) = &tools.node_workspace {
+            self.code_mode
+                .set_prelude(crate::embedded::NODE_WORKSPACE_PRELUDE);
+            self.layout.node_workspace = Some(Arc::from(tool.definition().description()));
         }
         if tools.without_escalation {
             registry.without_escalation();

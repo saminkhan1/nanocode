@@ -19,6 +19,7 @@ nanocode-platform.workspace = true
 nanocode-process-contracts.workspace = true
 nanocode-shell.workspace = true
 nanocode-sync.workspace = true
+nanocode-sys.workspace = true
 serde_json.workspace = true
 
 [lints]
@@ -28,3 +29,11 @@ workspace = true
 test = false
 doctest = false
 bench = false
+
+[dev-dependencies]
+nanocode-executor.workspace = true
+nanocode-tool-host.workspace = true
+nanocode-workspace-fs = { workspace = true, features = ["shell"] }
+
+[[test]]
+name = "node_workspace"

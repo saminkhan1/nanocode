@@ -229,6 +229,8 @@ pub struct Tools {
     pub(crate) without_escalation: bool,
     #[cfg(not(target_family = "wasm"))]
     pub(crate) cell_guard: Option<nanocode_code_mode::code_mode::CellGuard>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) node_workspace: Option<Arc<dyn Tool>>,
     pub(crate) cell_yield: Option<std::time::Duration>,
     pub(crate) exec_yield: Option<std::time::Duration>,
     pub(crate) output_budget: Option<usize>,
@@ -315,6 +317,8 @@ impl Default for Tools {
             without_escalation: false,
             #[cfg(not(target_family = "wasm"))]
             cell_guard: None,
+            #[cfg(not(target_family = "wasm"))]
+            node_workspace: None,
             cell_yield: None,
             exec_yield: None,
             output_budget: None,
@@ -1071,6 +1075,18 @@ impl ToolsBuilder {
     #[must_use]
     pub const fn cell_guard(mut self, guard: nanocode_code_mode::code_mode::CellGuard) -> Self {
         self.tools.cell_guard = Some(guard);
+        self
+    }
+
+    /// Connects `node:fs` in this session's cells to a workspace: `tool` (such as `nanocode_workspace::NodeWorkspace`)
+    /// answers it. Every request passes the holds and the effect gate, as a call of
+    /// [`NODE_WORKSPACE_TOOL`](crate::embedded::NODE_WORKSPACE_TOOL) that neither the model nor the cell's events show.
+    /// Its description, a verb phrase, tells the model what `node:fs` does.
+    /// Without one, `node:fs` is a tree in memory that ends with its cell.
+    #[cfg(not(target_family = "wasm"))]
+    #[must_use]
+    pub fn node_workspace(mut self, tool: Arc<dyn Tool>) -> Self {
+        self.tools.node_workspace = Some(tool);
         self
     }
 

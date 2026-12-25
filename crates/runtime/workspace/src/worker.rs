@@ -27,6 +27,7 @@ pub enum Job {
     List(Vec<u8>, Reply<Option<Vec<(Vec<u8>, Kind)>>>),
     Write(Vec<u8>, Vec<u8>, Reply<()>),
     Remove(Vec<u8>, Reply<()>),
+    Node(serde_json::Value, Reply<serde_json::Value>),
     Run(Command, Reply<Finished>),
     Upload(
         Vec<u8>,
@@ -176,6 +177,10 @@ impl Kept {
             }
             Job::Remove(path, reply) => {
                 let _ = reply.send(self.remove(&path).await);
+            }
+            Job::Node(request, reply) => {
+                let answered = crate::node::answer(&self.files, self.limits.file, &request);
+                let _ = reply.send(answered.await);
             }
             Job::Run(command, mut reply) => {
                 let again = sim::mutated(Mutation::RunsTwice).then(|| Command {

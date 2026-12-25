@@ -3,7 +3,9 @@ use super::execution::{
 };
 use super::*;
 use crate::attachment::{ProcessRouteStore, RemoteRoute, RunnerRouting};
-use nanocode_code_mode::embedded::{declares_hand, take_hand, tool_not_available};
+use nanocode_code_mode::embedded::{
+    NODE_WORKSPACE_TOOL, declares_hand, take_hand, tool_not_available,
+};
 use nanocode_code_mode::remote::{HandAuthorizer, HandCallDecision};
 use nanocode_sync::Atom;
 use std::sync::OnceLock;
@@ -76,6 +78,8 @@ pub(crate) struct ToolRegistry {
     excluded_code_tools: HashSet<String>,
     held: Arc<HeldMetadata>,
     catalog: OnceLock<Arc<Catalog>>,
+    /// Answers `node:fs` in this session's cells. Held and gated like every other tool, listed nowhere.
+    pub(super) node_workspace: Option<Arc<dyn Tool>>,
 }
 
 #[derive(Default)]
@@ -626,6 +630,9 @@ impl ToolRegistry {
         for provider in &mut self.providers {
             *provider = holds.wrap_provider(Arc::clone(provider));
         }
+        if let Some(tool) = &mut self.node_workspace {
+            *tool = holds.wrap(Arc::clone(tool));
+        }
     }
 
     pub(super) fn without_escalation(&mut self) {
@@ -750,6 +757,7 @@ impl ToolRegistry {
             excluded_code_tools: HashSet::new(),
             held: Arc::default(),
             catalog: OnceLock::new(),
+            node_workspace: None,
         }
     }
 
@@ -1121,6 +1129,16 @@ impl nanocode_code_mode::CodeModeToolset for ToolRegistry {
                     }
                 };
                 self.gated_nested(call_id, name, output).await
+            });
+        }
+        if let (NODE_WORKSPACE_TOOL, Some(tool)) = (name, &self.node_workspace) {
+            return Box::pin(async move {
+                let output = match to_raw_value(&input) {
+                    Ok(input) => tool.execute(ToolInput::Function(input), context).await,
+                    Err(error) => Err(error.into()),
+                };
+                let output = output.unwrap_or_else(|error| ToolOutput::error(error.to_string()));
+                self.gated_nested(context.call_id(), name, output).await
             });
         }
         Box::pin(Self::execute_nested(self, name, input, context))
