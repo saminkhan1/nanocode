@@ -877,7 +877,12 @@ impl ExecutionState {
                 map.insert("arguments".to_owned(), args);
                 (caller.clone(), Value::Object(map))
             } else {
-                (name.to_owned(), decoded.unwrap_or(Value::Null))
+                // An MCP server that listed its tools after this cell began: they are functions, so none is `{}`.
+                let none = || match split_mcp_deferred(name) {
+                    Some(_) => Value::Object(serde_json::Map::new()),
+                    None => Value::Null,
+                };
+                (name.to_owned(), decoded.unwrap_or_else(none))
             }
         } else {
             (name.to_owned(), decoded.unwrap_or(Value::Null))

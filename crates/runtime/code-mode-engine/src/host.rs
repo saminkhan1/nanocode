@@ -1252,6 +1252,44 @@ text(JSON.stringify(proc));
         }
     }
 
+    /// An MCP server may list its tools only after the cell took its catalog; its tools are functions all the same.
+    #[test]
+    fn a_call_with_no_arguments_reaches_an_mcp_tool_as_an_object_listed_or_not() {
+        let mut host = EmbeddedHost::spawn().expect("spawn host");
+        let listed = serde_json::json!({ "name": "mcp__acme__listed", "kind": "function", "input_schema": { "type": "object" } });
+        let tools = Arc::new(CellTools::encode(&[listed]).expect("encode tools"));
+        let source = "await tools.mcp__acme__listed(); await tools.mcp__acme__late(); await tools.mcp__acme__late({ a: 1 }); await tools.other();";
+        host.start_cell(
+            1,
+            source,
+            HashMap::new(),
+            tools,
+            None,
+            None,
+            Interrupt::new(),
+        )
+        .expect("start_cell");
+        let mut inputs = Vec::new();
+        poll_ready(async {
+            loop {
+                match host.read_event().await.expect("read_event") {
+                    RuntimeEvent::ToolCall { id, input, .. } => {
+                        inputs.push(input);
+                        host.send_tool_result(1, id, r#""ok""#.into(), true)
+                            .expect("send_tool_result");
+                    }
+                    RuntimeEvent::Done { .. } => break,
+                    RuntimeEvent::Error { message, .. } => panic!("{message}"),
+                    _ => {}
+                }
+            }
+        });
+        assert_eq!(
+            serde_json::Value::Array(inputs),
+            serde_json::json!([{}, {}, { "a": 1 }, null])
+        );
+    }
+
     #[test]
     fn syntax_error_beats_typecheck_error_on_broken_template_literal() {
         let mut host = EmbeddedHost::spawn().unwrap().with_typecheck(true);
