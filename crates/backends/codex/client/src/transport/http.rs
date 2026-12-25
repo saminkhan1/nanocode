@@ -20,6 +20,24 @@ const TURN_STATE_HEADER: &str = "x-codex-turn-state";
 const ZSTD_LEVEL: i32 = 3;
 use super::idle::STREAM_IDLE_TIMEOUT;
 
+#[cfg(not(target_family = "wasm"))]
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(not(target_family = "wasm"))]
+const HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn client() -> nanocode_http::Client {
+    nanocode_http::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .head_timeout(HEAD_TIMEOUT)
+        .default_headers(nanocode_http::accept_encoding(
+            nanocode_http::header::HeaderMap::new(),
+        ))
+        .build()
+        .expect("the Responses HTTP client builds")
+}
+
 pub(super) async fn idle_within<T>(
     timer: &mut super::idle::IdleTimer,
     read: impl std::future::Future<Output = T>,
@@ -276,7 +294,7 @@ impl ResponsesHttp {
             .execute(request)
             .await
             .map(nanocode_http::decode_flate_response)
-            .map_err(map_http_error)?;
+            .map_err(map_send_error)?;
         let status = response.status();
         if !status.is_success() {
             let retry_after = RetryAfter::from_headers(response.headers());
@@ -624,6 +642,22 @@ fn encode_error(error: &dyn std::error::Error) -> ResponsesError {
         retryable: false,
         timeout: false,
         detail: format!("zstd request body: {error}"),
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn map_send_error(error: nanocode_http::Error) -> ResponsesError {
+    if !error.is_timeout() || error.is_connect() {
+        return map_http_error(error);
+    }
+    ResponsesError::HttpRequest {
+        detail: format!(
+            "the provider did not start its answer ({}); {}",
+            nanocode_http::error_detail(&error),
+            super::idle::STALLED
+        ),
+        retryable: true,
+        timeout: true,
     }
 }
 
