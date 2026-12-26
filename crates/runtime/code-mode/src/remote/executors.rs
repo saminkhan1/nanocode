@@ -437,6 +437,20 @@ impl CodeModeObserver for Delivered<'_> {
     }
 }
 
+/// A call on `hand` that came back with no result. One the hand may have received and run carries nanocode's
+/// `outcome_unknown` marker, as a lost MCP call does, so no caller records it as a call that did not run. `error` is
+/// what Code Mode throws to the script (`failureText`).
+fn no_result(hand: &str, error: &CodeModeHostError) -> ToolOutput {
+    let message = format!("hand `{hand}`: {error}");
+    let output = ToolOutput::error(message.clone());
+    if error.is_unsent() {
+        return output;
+    }
+    output.with_structured_result(
+        json!({"outcome": "unknown", "outcome_unknown": true, "error": message}),
+    )
+}
+
 fn disconnected(name: &str) -> CodeModeHostError {
     CodeModeHostError::new(format!(
         "hand `{name}` selected for this session is not connected; nothing was dispatched"
@@ -514,12 +528,15 @@ impl HandCalls for ExecutorCalls {
                 match host.recover_call(context).await {
                     Ok(Some(output)) => return output,
                     Ok(None) => {
-                        return ToolOutput::error(format!(
-                            "hand `{hand}`: an earlier brain dispatched this call and its outcome is unknown; it was not retried"
-                        ));
+                        return no_result(
+                            hand,
+                            &CodeModeHostError::new(
+                                "an earlier brain dispatched this call and its outcome is unknown; it was not retried",
+                            ),
+                        );
                     }
                     Err(error) if error.is_unsent() => {}
-                    Err(error) => return ToolOutput::error(format!("hand `{hand}`: {error}")),
+                    Err(error) => return no_result(hand, &error),
                 }
             }
             self.call(hand, name, input, context).await
@@ -1002,7 +1019,7 @@ impl CodeModeExecutors {
         }
         match host.call(name, input, context).await {
             Ok(output) => output,
-            Err(error) => ToolOutput::error(format!("hand `{hand}`: {error}")),
+            Err(error) => no_result(hand, &error),
         }
     }
 
@@ -1751,6 +1768,7 @@ impl CodeModeHost for CodeModeExecutors {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nanocode_sync::FutureExt as _;
 
     struct StaticHost(Vec<ToolDefinition>);
 
@@ -1768,6 +1786,57 @@ mod tests {
             _context: ToolContext<'a>,
         ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
             Box::pin(async { Err(CodeModeHostError::new("unused")) })
+        }
+    }
+
+    struct FailingHost(fn() -> CodeModeHostError);
+
+    impl CodeModeHost for FailingHost {
+        fn tool_definitions(
+            &self,
+            _session_id: &str,
+        ) -> Result<Vec<ToolDefinition>, CodeModeHostError> {
+            Ok(Vec::new())
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _source: &'a str,
+            _context: ToolContext<'a>,
+        ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+            Box::pin(async { Err(CodeModeHostError::new("unused")) })
+        }
+
+        fn call<'a>(
+            &'a self,
+            _name: &'a str,
+            _input: Value,
+            _context: ToolContext<'a>,
+        ) -> HostFuture<'a, Result<ToolOutput, CodeModeHostError>> {
+            Box::pin(async { Err((self.0)()) })
+        }
+    }
+
+    /// A call the hand may have run is marked; one that never left is a plain failure. Both say the same to the script.
+    #[test]
+    fn a_hand_call_without_a_result_is_marked_unknown_unless_it_was_never_sent() {
+        for (error, unknown) in [
+            ((|| CodeModeHostError::new("it broke")) as fn() -> _, true),
+            (|| CodeModeHostError::unsent("it broke"), false),
+        ] {
+            let executors = CodeModeExecutors::new();
+            executors.insert("desk", Arc::new(FailingHost(error)));
+            let context = ToolContext::new("", "sess-1", "call-1", &[], usize::MAX);
+            let output = executors
+                .call_on("desk", "bash", json!({}), context)
+                .now_or_never()
+                .expect("the host answers at once");
+            let result = output.structured_result();
+            assert!(!output.success);
+            assert_eq!(result["outcome"] == "unknown", unknown, "{result}");
+            assert_eq!(result["outcome_unknown"] == true, unknown, "{result}");
+            let thrown = if unknown { &result["error"] } else { &result };
+            assert_eq!(*thrown, json!("hand `desk`: it broke"));
         }
     }
 
