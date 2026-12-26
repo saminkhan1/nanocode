@@ -65,7 +65,7 @@ pub type ConfirmRefusal =
 /// (fork-owned, Wexpro): the crate version and the upstream commit the fork sits on. A brain that pins this tree
 /// refuses any other version, so a `nanocode hand` built from another tree never attaches by mistake. It is a drift
 /// guard, not a security boundary: a hand can report any version it likes.
-pub const HAND_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+wexpro.a6962dbb");
+pub const HAND_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+wexpro.4492fcd4");
 
 pub struct Hand {
     endpoint: HandEndpoint,
