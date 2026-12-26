@@ -26,10 +26,6 @@
   const preludeAtSetup = native("__nanocodePreludeAtSetup");
   const nativeQuiet = native("__nanocodeQuiet");
   const nativeBytes = {
-    put: native("__nanocodeBytesPut"),
-    take: native("__nanocodeBytesTake"),
-    text: native("__nanocodeBytesText"),
-    discard: native("__nanocodeBytesDiscard"),
     decode: native("__nanocodeBytesDecode"),
     encode: native("__nanocodeBytesEncode"),
     toBase64: native("__nanocodeBytesToBase64"),
@@ -37,12 +33,8 @@
     digest: native("__nanocodeBytesDigest"),
     random: native("__nanocodeBytesRandom"),
   };
-  if (nativeBytes.put) {
+  if (nativeBytes.decode) {
     globalThis.__nanocodeBytes = {
-      put: nativeBytes.put,
-      take: (id) => nativeBytes.take(id).buffer,
-      text: nativeBytes.text,
-      discard: nativeBytes.discard,
       decode: nativeBytes.decode,
       encode: (value) => nativeBytes.encode(value).buffer,
       toBase64: nativeBytes.toBase64,

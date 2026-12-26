@@ -1,60 +1,16 @@
-use std::{
-    borrow::Cow,
-    collections::BTreeMap,
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::borrow::Cow;
 
-use nanocode_sync::{Atom, Slot};
-
-use djs_embed::{ErrorKind, HostCall, Throw};
-use nanocode_platform::Instant;
+use djs_embed::{HostCall, Throw};
 use nanocode_sys::base64::{Alphabet, DecodePadding, Engine};
 
 use crate::cell::{ExecutionState, Reply};
 
-struct Buffer {
-    at: Instant,
-    bytes: Slot<Vec<u8>>,
-}
-
-static BUFFERS: OnceLock<Atom<BTreeMap<u64, Arc<Buffer>>>> = OnceLock::new();
 const BASE64_ERROR: &str = "Base64Error";
 const FORGIVING: Engine = Engine::new(Alphabet::Standard, true, DecodePadding::Indifferent, true);
-const UNCLAIMED: Duration = Duration::from_secs(600);
-static NEXT: AtomicU64 = AtomicU64::new(1);
-
-fn buffers() -> &'static Atom<BTreeMap<u64, Arc<Buffer>>> {
-    BUFFERS.get_or_init(Atom::default)
-}
-
-pub fn put(bytes: Vec<u8>) -> u64 {
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let buffer = Arc::new(Buffer {
-        at: nanocode_platform::now(),
-        bytes: Slot::new(Some(bytes)),
-    });
-    buffers().update(|buffers| {
-        buffers.retain(|_, buffer| nanocode_platform::elapsed(buffer.at) < UNCLAIMED);
-        buffers.insert(id, Arc::clone(&buffer));
-    });
-    id
-}
-
-pub fn take(id: u64) -> Option<Vec<u8>> {
-    buffers()
-        .update(|buffers| buffers.remove(&id))?
-        .bytes
-        .take()
-}
 
 use crate::setup::{
-    BYTES_DECODE as DECODE, BYTES_DIGEST as DIGEST, BYTES_DISCARD as DISCARD,
-    BYTES_ENCODE as ENCODE, BYTES_FROM_BASE64 as FROM_BASE64, BYTES_PUT as PUT,
-    BYTES_RANDOM as RANDOM, BYTES_TAKE as TAKE, BYTES_TEXT as TEXT, BYTES_TO_BASE64 as TO_BASE64,
+    BYTES_DECODE as DECODE, BYTES_DIGEST as DIGEST, BYTES_ENCODE as ENCODE,
+    BYTES_FROM_BASE64 as FROM_BASE64, BYTES_RANDOM as RANDOM, BYTES_TO_BASE64 as TO_BASE64,
 };
 
 fn index(call: &HostCall<'_>, at: usize) -> Option<usize> {
@@ -103,30 +59,11 @@ fn text(bytes: Vec<u8>, fatal: bool) -> Result<Reply<'static>, Throw> {
     }
 }
 
-fn stored(call: &HostCall<'_>, at: usize) -> Result<Vec<u8>, Throw> {
-    let id = call.arg(at).as_number().unwrap_or(0.0);
-    take(id as u64).ok_or_else(|| {
-        Throw::new(
-            ErrorKind::ReferenceError,
-            format!("byte buffer {id} is gone"),
-        )
-    })
-}
-
 pub(crate) fn host_call(
     state: &mut ExecutionState,
     call: &HostCall<'_>,
 ) -> Result<Reply<'static>, Throw> {
     match call.fn_id() {
-        PUT => Ok(Reply::Number(
-            put(source(call, 0, 1, 2)?.into_owned()) as f64
-        )),
-        TAKE => stored(call, 0).map(Reply::Bytes),
-        TEXT => text(stored(call, 0)?, call.arg(1).as_bool().unwrap_or(false)),
-        DISCARD => {
-            take(call.arg(0).as_number().unwrap_or(0.0) as u64);
-            Ok(Reply::Nothing)
-        }
         DECODE => text(
             view(call, 0, 1, 2)?.to_vec(),
             call.arg(3).as_bool().unwrap_or(false),

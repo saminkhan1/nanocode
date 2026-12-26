@@ -1003,6 +1003,22 @@ mod tests {
     }
 
     #[test]
+    fn no_script_reads_bytes_another_script_left() {
+        let (_, _, error) = run_cell(
+            "const bytes = globalThis.__nanocodeBytes; if (bytes.put) bytes.put('LEFT-BY-ANOTHER');",
+            None,
+        );
+        assert_eq!(error, None);
+        let (_, texts, error) = run_cell(
+            "const bytes = globalThis.__nanocodeBytes; const found = [];
+             for (let id = 0; id < 10000; id += 1) { try { found.push(bytes.text(id)); } catch {} }
+             text(found.join(',') || 'nothing');",
+            None,
+        );
+        assert_eq!((texts, error), (vec!["nothing".to_string()], None));
+    }
+
+    #[test]
     fn unbound_identifiers_fail_before_side_effects() {
         let cases = [
             (
